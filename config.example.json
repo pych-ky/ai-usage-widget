@@ -1,0 +1,40 @@
+{
+  "data_dir": "~/Library/Application Support/ai-usage-widget",
+  "copilot_workdir": null,
+  "widget_app_exec": "/Applications/AI Usage.app/Contents/MacOS/AIUsage",
+  "accounts": [
+    {
+      "id": "claude-code",
+      "provider": "claude",
+      "label": "Claude Code",
+      "short_label": "Claude Code",
+      "enabled": true
+    },
+    {
+      "id": "codex",
+      "provider": "codex",
+      "label": "Codex",
+      "short_label": "Codex",
+      "command": "codex",
+      "codex_home": null,
+      "use_login_shell": false,
+      "exclude_limit_ids": [],
+      "enabled": true
+    },
+    {
+      "id": "copilot",
+      "provider": "copilot",
+      "label": "GitHub Copilot",
+      "short_label": "Copilot",
+      "enabled": true
+    },
+    {
+      "id": "antigravity",
+      "provider": "antigravity",
+      "label": "Antigravity CLI",
+      "short_label": "Antigravity",
+      "exclude_bucket_prefixes": [],
+      "enabled": true
+    }
+  ]
+}
