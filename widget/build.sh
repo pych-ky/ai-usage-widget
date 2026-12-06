@@ -30,7 +30,7 @@ BUILD_FINGERPRINT="$(
 # Whether PlugInKit lists the extension at this install path.
 widget_is_registered() {
   local ext_path
-  ext_path="$(CDPATH= cd -- "${INSTALL_DIR}" && pwd -P)/${APP_NAME}.app/Contents/PlugIns/${EXT_NAME}.appex"
+  ext_path="$(CDPATH='' cd -- "${INSTALL_DIR}" && pwd -P)/${APP_NAME}.app/Contents/PlugIns/${EXT_NAME}.appex"
   pluginkit -m -A -D -v -i "${EXT_BUNDLE_ID}" 2>/dev/null |
     awk -F '\t' -v path="${ext_path}" '$NF == path { found = 1 } END { exit !found }'
 }
