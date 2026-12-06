@@ -1556,31 +1556,40 @@ def fetch_antigravity_orca(account_id, label, orca_account, cli="orca",
     target_lower = target.lower()
     rate_limits_root = result.get("rateLimits") if isinstance(result.get("rateLimits"), dict) else {}
     entries = rate_limits_root.get("antigravityAccounts")
+    ag_root = result.get("antigravity") if isinstance(result.get("antigravity"), dict) else {}
+    registered = ag_root.get("accounts") if isinstance(ag_root.get("accounts"), list) else None
     matched = None
     if isinstance(entries, list):
         entries = [entry for entry in entries if isinstance(entry, dict)]
         matched = next((e for e in entries if str(e.get("accountId") or "").strip() == target), None)
         if matched is None:
-            by_email = [
-                e for e in entries
-                if target_lower and str(e.get("email") or "").strip().lower() == target_lower
-            ]
+            # 利用枠一覧は登録一覧と別に取得されるため、メールは登録一覧で ID に解決してから利用枠を引く。
+            if registered is not None:
+                ids = [
+                    str(item.get("id") or "").strip() for item in registered
+                    if isinstance(item, dict) and target_lower
+                    and str(item.get("email") or "").strip().lower() == target_lower
+                ]
+            else:
+                ids = [
+                    str(e.get("accountId") or "").strip() for e in entries
+                    if target_lower and str(e.get("email") or "").strip().lower() == target_lower
+                ]
             # 同じメールアドレスが複数の組織にある場合は、別アカウントの残量を表示しないよう ID の指定を求める。
-            if len(by_email) > 1:
+            if len(ids) > 1:
                 acct["error"] = "orca_account_ambiguous"
                 log(f"{account_id}: error={acct['error']}")
                 return acct
-            matched = by_email[0] if by_email else None
+            if ids:
+                matched = next((e for e in entries if str(e.get("accountId") or "").strip() == ids[0]), None)
 
     if matched is None:
-        ag_root = result.get("antigravity") if isinstance(result.get("antigravity"), dict) else {}
-        registered = ag_root.get("accounts") if isinstance(ag_root.get("accounts"), list) else []
         known = any(
             isinstance(item, dict) and (
                 str(item.get("id") or "").strip() == target
                 or str(item.get("email") or "").strip().lower() == target_lower
             )
-            for item in registered
+            for item in registered or []
         )
         acct["error"] = "rate_limits_unavailable" if known else "account_not_found"
         log(f"{account_id}: error={acct['error']}")
