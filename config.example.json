@@ -2,6 +2,10 @@
   "data_dir": "~/Library/Application Support/ai-usage-widget",
   "copilot_workdir": null,
   "widget_app_exec": "/Applications/AI Usage.app/Contents/MacOS/AIUsage",
+  "quiet_hours": {
+    "start": 2,
+    "end": 8
+  },
   "accounts": [
     {
       "id": "claude-code",
@@ -33,6 +37,7 @@
       "provider": "antigravity",
       "label": "Antigravity CLI",
       "short_label": "Antigravity",
+      "orca_account": null,
       "exclude_bucket_prefixes": [],
       "enabled": true
     }

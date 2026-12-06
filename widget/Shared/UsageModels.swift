@@ -1,9 +1,31 @@
+// Usage data models and the loader that turns config.json and ai-usage.json into widget cards.
 import Foundation
 
 // MARK: - Raw JSON schemas
 
 struct WidgetConfigFile: Decodable {
+    let quietHours: WidgetQuietHours?
     let accounts: [WidgetAccountConfig]?
+
+    enum CodingKeys: String, CodingKey {
+        case quietHours = "quiet_hours"
+        case accounts
+    }
+}
+
+struct WidgetQuietHours: Decodable {
+    let start: Int
+    let end: Int
+
+    // Returns whether a local hour is inside the quiet window (end 24 means midnight).
+    func contains(hour: Int) -> Bool {
+        guard (0...23).contains(start), (0...24).contains(end) else { return false }
+        let endHour = end == 24 ? 0 : end
+        if start == endHour { return false }
+        return start < endHour
+            ? (hour >= start && hour < endHour)
+            : (hour >= start || hour < endHour)
+    }
 }
 
 struct WidgetAccountConfig: Decodable {
@@ -20,14 +42,10 @@ struct WidgetAccountConfig: Decodable {
 }
 
 struct AIUsageFile: Decodable {
-    let schemaVersion: Int?
-    let collectorVersion: Int?
     let generatedAt: String?
     let accounts: [RawAccount]
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion = "schema_version"
-        case collectorVersion = "collector_version"
         case generatedAt = "generated_at"
         case accounts
     }
@@ -43,29 +61,29 @@ struct RawAccount: Decodable {
     let fetchedAt: String?
     let windows: [RawWindow]?
     let credits: [RawCredit]?
-    let detailsComplete: Bool?
     let error: String?
 
     enum CodingKeys: String, CodingKey {
         case id, provider, label, plan, status
         case shortLabel = "short_label"
         case fetchedAt = "fetched_at"
-        case windows, credits
-        case detailsComplete = "details_complete"
-        case error
+        case windows, credits, error
     }
 }
 
 struct RawWindow: Decodable {
     let name: String
     let remainingPercent: Double?
+    let remainingAmount: Double?
+    let disabled: Bool?
     let durationMins: Int?
     let resetsAt: String?
     let resetText: String?
 
     enum CodingKeys: String, CodingKey {
-        case name
+        case name, disabled
         case remainingPercent = "remaining_percent"
+        case remainingAmount = "remaining_amount"
         case durationMins = "duration_mins"
         case resetsAt = "resets_at"
         case resetText = "reset_text"
@@ -91,30 +109,6 @@ struct RawCredit: Decodable {
         case appliesTo = "applies_to"
         case hasCredits = "has_credits"
         case resetText = "reset_text"
-    }
-}
-
-struct AntigravityQuotaFile: Decodable {
-    let observedAt: String?
-    let quota: [String: RawAntigravityQuota]?
-
-    enum CodingKeys: String, CodingKey {
-        case observedAt = "observed_at"
-        case quota
-    }
-}
-
-struct RawAntigravityQuota: Decodable {
-    let remainingFraction: Double?
-    let remainingAmount: Double?
-    let resetTime: String?
-    let disabled: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case remainingFraction = "remaining_fraction"
-        case remainingAmount = "remaining_amount"
-        case resetTime = "reset_time"
-        case disabled
     }
 }
 
@@ -176,18 +170,21 @@ enum UsageLoader {
             .appendingPathComponent(relPath, isDirectory: true)
     }
 
+    // Builds the widget snapshot from config.json and ai-usage.json, including the next refresh date.
     static func load(from directory: URL = defaultDataDirectory(), now: Date = Date()) -> UsageSnapshot {
         let configURL = directory.appendingPathComponent("config.json")
         let usageURL = directory.appendingPathComponent("ai-usage.json")
-        let agURL = directory.appendingPathComponent("antigravity-quota.json")
 
-        let configAccounts = loadEnabledConfigAccounts(from: configURL)
+        let config = loadConfig(from: configURL)
+        let configAccounts = config?.accounts?.filter { $0.enabled != false }
         var cards: [AccountCardModel] = []
         var generatedAt: Date? = nil
-        var refreshCandidates: [Date] = [now.addingTimeInterval(10 * 60)]
+        var refreshCandidates: [Date] = []
 
-        if let nextScheduled = nextCollectionRefreshDate(after: now) {
+        if let nextScheduled = nextCollectionRefreshDate(after: now, quietHours: config?.quietHours) {
             refreshCandidates.append(nextScheduled)
+        } else {
+            refreshCandidates.append(now.addingTimeInterval(10 * 60))
         }
 
         var parsedUsage: AIUsageFile? = nil
@@ -234,21 +231,6 @@ enum UsageLoader {
                 let title = entry.label ?? entry.id
                 let shortTitle = entry.shortLabel ?? title
 
-                if provider == "antigravity" {
-                    let (agCard, agResetDates) = loadAntigravityCard(
-                        from: agURL,
-                        id: entry.id,
-                        title: title,
-                        shortTitle: shortTitle,
-                        now: now
-                    )
-                    cards.append(agCard)
-                    for d in agResetDates where d > now {
-                        refreshCandidates.append(d.addingTimeInterval(60))
-                    }
-                    continue
-                }
-
                 if let raw = accountsByID[entry.id] {
                     let (card, resetDates) = buildAccountCard(
                         raw,
@@ -279,32 +261,16 @@ enum UsageLoader {
                     ))
                 }
             }
-        } else {
-            if let parsed = parsedUsage {
-                for account in parsed.accounts {
-                    let (card, resetDates) = buildAccountCard(account, now: now)
-                    cards.append(card)
-                    for d in resetDates where d > now {
-                        refreshCandidates.append(d.addingTimeInterval(60))
-                    }
-                }
-            } else if let errCard = usageErrorCard {
-                cards.append(errCard)
-            }
-
-            if FileManager.default.fileExists(atPath: agURL.path) {
-                let (agCard, agResetDates) = loadAntigravityCard(
-                    from: agURL,
-                    id: "antigravity",
-                    title: "Antigravity CLI",
-                    shortTitle: "Antigravity",
-                    now: now
-                )
-                cards.append(agCard)
-                for d in agResetDates where d > now {
+        } else if let parsed = parsedUsage {
+            for account in parsed.accounts {
+                let (card, resetDates) = buildAccountCard(account, now: now)
+                cards.append(card)
+                for d in resetDates where d > now {
                     refreshCandidates.append(d.addingTimeInterval(60))
                 }
             }
+        } else if let errCard = usageErrorCard {
+            cards.append(errCard)
         }
 
         let nextRefresh = refreshCandidates.min() ?? now.addingTimeInterval(15 * 60)
@@ -316,13 +282,12 @@ enum UsageLoader {
         )
     }
 
-    private static func loadEnabledConfigAccounts(from url: URL) -> [WidgetAccountConfig]? {
-        guard let data = try? Data(contentsOf: url),
-              let parsed = try? JSONDecoder().decode(WidgetConfigFile.self, from: data),
-              let accounts = parsed.accounts else {
+    // Reads config.json; returns nil when it is missing or invalid.
+    private static func loadConfig(from url: URL) -> WidgetConfigFile? {
+        guard let data = try? Data(contentsOf: url) else {
             return nil
         }
-        return accounts.filter { $0.enabled != false }
+        return try? JSONDecoder().decode(WidgetConfigFile.self, from: data)
     }
 
     // MARK: Card builders
@@ -339,6 +304,7 @@ enum UsageLoader {
         return "generic"
     }
 
+    // Builds one account's card, or an error card, by dispatching to the provider-specific builder.
     private static func buildAccountCard(
         _ account: RawAccount,
         providerOverride: String? = nil,
@@ -388,6 +354,14 @@ enum UsageLoader {
             )
         case "copilot":
             return buildCopilotCard(
+                account,
+                title: title,
+                shortTitle: shortTitle,
+                timestampText: timestampText,
+                now: now
+            )
+        case "antigravity":
+            return buildAntigravityCard(
                 account,
                 title: title,
                 shortTitle: shortTitle,
@@ -455,6 +429,7 @@ enum UsageLoader {
         )
     }
 
+    // Builds the Codex card: short windows first, then the weekly window and longer windows.
     private static func buildCodexCard(
         _ account: RawAccount,
         title: String,
@@ -466,11 +441,18 @@ enum UsageLoader {
         var rows: [QuotaRowModel] = []
         var resetDates: [Date] = []
 
+        let shortWindows = windows.filter { win in
+            if let mins = win.durationMins {
+                return mins > 0 && mins < 10080
+            }
+            return win.name == "primary" || win.name.hasSuffix("/primary")
+        }
         let longWindows = windows.filter { ($0.durationMins ?? 0) > 10080 }
-        let weeklyWindow = windows.first { ($0.durationMins ?? 0) == 10080 || $0.name == "codex/secondary" }
+        let weeklyWindow = windows.first { $0.durationMins == 10080 }
+            ?? windows.first { $0.durationMins == nil && ($0.name == "secondary" || $0.name.hasSuffix("/secondary")) }
 
-        for (index, win) in longWindows.enumerated() {
-            let label = codexDurationLabel(win.durationMins) ?? win.name
+        for (index, win) in shortWindows.enumerated() {
+            let label = codexDurationLabel(win.durationMins) ?? "5時間枠"
             let (resetStr, parsedDate) = formatWindowReset(
                 resetsAt: win.resetsAt,
                 resetText: win.resetText,
@@ -479,7 +461,7 @@ enum UsageLoader {
             )
             if let d = parsedDate { resetDates.append(d) }
             rows.append(makeRow(
-                id: "\(account.id)-long-\(index)",
+                id: "\(account.id)-short-\(index)",
                 label: label,
                 percent: win.remainingPercent,
                 resetText: resetStr,
@@ -506,6 +488,25 @@ enum UsageLoader {
             ))
         } else {
             rows.append(unknownRow(id: "\(account.id)-weekly-missing", label: "週次枠"))
+        }
+
+        for (index, win) in longWindows.enumerated() {
+            let label = codexDurationLabel(win.durationMins) ?? win.name
+            let (resetStr, parsedDate) = formatWindowReset(
+                resetsAt: win.resetsAt,
+                resetText: win.resetText,
+                referenceDate: now,
+                now: now
+            )
+            if let d = parsedDate { resetDates.append(d) }
+            rows.append(makeRow(
+                id: "\(account.id)-long-\(index)",
+                label: label,
+                percent: win.remainingPercent,
+                resetText: resetStr,
+                isStale: false,
+                subNote: nil
+            ))
         }
 
         return (
@@ -625,107 +626,39 @@ enum UsageLoader {
         )
     }
 
-    private static func loadAntigravityCard(
-        from url: URL,
-        id: String,
+    // Builds the Antigravity card from its per-model quota buckets.
+    private static func buildAntigravityCard(
+        _ account: RawAccount,
         title: String,
         shortTitle: String,
+        timestampText: String,
         now: Date
     ) -> (AccountCardModel, [Date]) {
-        guard let data = try? Data(contentsOf: url) else {
-            return (
-                AccountCardModel(
-                    id: id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: nil,
-                    timestampText: "未取得",
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "未取得（観測ファイルなし）"
-                ),
-                []
-            )
-        }
-
-        guard let parsed = try? JSONDecoder().decode(AntigravityQuotaFile.self, from: data) else {
-            return (
-                AccountCardModel(
-                    id: id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: nil,
-                    timestampText: "未取得",
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "未取得（JSON解析失敗）"
-                ),
-                []
-            )
-        }
-
-        guard let observedStr = parsed.observedAt, let observedDate = parseISO8601(observedStr) else {
-            return (
-                AccountCardModel(
-                    id: id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: nil,
-                    timestampText: "未取得",
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "未取得（観測時刻が不正）"
-                ),
-                []
-            )
-        }
-
-        let isFresh = now.timeIntervalSince(observedDate) < 30 * 60
-        let timestampText = isFresh
-            ? "\(formatHeaderDate(observedDate)) 取得"
-            : "\(formatHeaderDate(observedDate)) 観測"
-        guard let quotaMap = parsed.quota, !quotaMap.isEmpty else {
-            return (
-                AccountCardModel(
-                    id: id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: nil,
-                    timestampText: timestampText,
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "未取得（利用枠が空）"
-                ),
-                []
-            )
-        }
-
-        let sortedKeys = quotaMap.keys.sorted { lhs, rhs in
+        let windows = (account.windows ?? []).sorted { lhs, rhs in
             let order = ["gemini-5h", "gemini-weekly"]
-            let li = order.firstIndex(of: lhs) ?? Int.max
-            let ri = order.firstIndex(of: rhs) ?? Int.max
+            let li = order.firstIndex(of: lhs.name) ?? Int.max
+            let ri = order.firstIndex(of: rhs.name) ?? Int.max
             if li != ri { return li < ri }
-            return lhs < rhs
+            return lhs.name < rhs.name
         }
 
         var rows: [QuotaRowModel] = []
         var resetDates: [Date] = []
 
-        for key in sortedKeys {
-            guard let item = quotaMap[key] else { continue }
+        for win in windows {
             let label: String
-            switch key {
+            switch win.name {
             case "gemini-5h":
                 label = "Gemini 5時間"
             case "gemini-weekly":
                 label = "Gemini週次"
             default:
-                label = key
+                label = win.name
             }
 
-            if item.disabled == true {
+            if win.disabled == true {
                 rows.append(QuotaRowModel(
-                    id: "ag-\(key)",
+                    id: "\(account.id)-\(win.name)",
                     label: label,
                     percent: nil,
                     percentText: "無効",
@@ -736,76 +669,58 @@ enum UsageLoader {
                 continue
             }
 
-            let resetDate = item.resetTime.flatMap(parseISO8601)
+            let resetDate = win.resetsAt.flatMap(parseISO8601)
             if let rd = resetDate { resetDates.append(rd) }
-
             let resetPassed = resetDate.map { now > $0 } ?? false
             let resetText: String
             if let rd = resetDate {
-                if resetPassed {
-                    resetText = "\(formatResetDateTime(rd, now: now, preferToday: false)) にリセット済み"
-                } else {
-                    resetText = "リセット \(formatResetDateTime(rd, now: now, preferToday: true))"
-                }
+                resetText = resetPassed
+                    ? "\(formatResetDateTime(rd, now: now, preferToday: false)) にリセット済み"
+                    : "リセット \(formatResetDateTime(rd, now: now, preferToday: true))"
             } else {
                 resetText = "リセット 未取得"
             }
 
-            let subNote = resetPassed ? "観測後にリセット時刻を過ぎたため、現在値は不明です。" : nil
-
-            if let fraction = item.remainingFraction {
-                let pct = min(max(fraction * 100.0, 0.0), 100.0)
-                let barKind: BarKind = (!isFresh || resetPassed)
-                    ? .stale
-                    : (pct < 50.0 ? .low : .normal)
+            if let pct = win.remainingPercent {
+                let clamped = min(max(pct, 0.0), 100.0)
+                let barKind: BarKind = resetPassed ? .stale : (clamped < 50.0 ? .low : .normal)
                 rows.append(QuotaRowModel(
-                    id: "ag-\(key)",
+                    id: "\(account.id)-\(win.name)",
                     label: label,
-                    percent: pct,
-                    percentText: formatPercent(pct, allowDecimal: true),
+                    percent: clamped,
+                    percentText: formatPercent(clamped, allowDecimal: true),
                     resetText: resetText,
                     barKind: barKind,
-                    subNote: subNote
+                    subNote: resetPassed ? "取得後にリセット時刻を過ぎたため、現在値は不明です。" : nil
                 ))
-            } else if let amount = item.remainingAmount {
+            } else if let amount = win.remainingAmount {
                 rows.append(QuotaRowModel(
-                    id: "ag-\(key)",
+                    id: "\(account.id)-\(win.name)",
                     label: label,
                     percent: nil,
                     percentText: "\(formatNumber(amount))（単位未提示）",
                     resetText: resetText,
                     barKind: .unknown,
-                    subNote: subNote
+                    subNote: nil
                 ))
             } else {
-                rows.append(QuotaRowModel(
-                    id: "ag-\(key)",
-                    label: label,
-                    percent: nil,
-                    percentText: "未取得",
-                    resetText: resetText,
-                    barKind: .unknown,
-                    subNote: subNote
-                ))
+                rows.append(unknownRow(id: "\(account.id)-\(win.name)", label: label))
             }
         }
 
-        var footerNotes: [String] = []
-        if now.timeIntervalSince(observedDate) >= 24 * 60 * 60 {
-            footerNotes.append("観測から24時間以上経過しているため、現在値は不明です。")
-        } else if !isFresh {
-            footerNotes.append("数値はいずれも観測時のもので、その後の使用は反映されていません。")
+        if rows.isEmpty {
+            rows.append(unknownRow(id: "\(account.id)-empty", label: "利用枠"))
         }
 
         return (
             AccountCardModel(
-                id: id,
+                id: account.id,
                 title: title,
                 shortTitle: shortTitle,
-                plan: nil,
+                plan: account.plan,
                 timestampText: timestampText,
                 rows: rows,
-                footerNotes: footerNotes,
+                footerNotes: [],
                 errorMessage: nil
             ),
             resetDates
@@ -1080,14 +995,14 @@ enum UsageLoader {
         return plain.date(from: str)
     }
 
-    // Matches collector schedule (:05, :15, :25, :35, :45, :55); schedule widget refresh 1 minute later.
-    private static func nextCollectionRefreshDate(after now: Date) -> Date? {
+    // Matches collector schedule (:00, :10, :20, :30, :40, :50, skipping config.quiet_hours); refresh 1 minute later.
+    private static func nextCollectionRefreshDate(after now: Date, quietHours: WidgetQuietHours?) -> Date? {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = displayTimeZone
         let base = cal.dateComponents([.year, .month, .day, .hour], from: now)
-        let minuteSlots = [6, 16, 26, 36, 46, 56]
+        let minuteSlots = [1, 11, 21, 31, 41, 51]
         var candidates: [Date] = []
-        for hourOffset in 0...1 {
+        for hourOffset in 0...48 {
             for m in minuteSlots {
                 var c = base
                 c.minute = m
@@ -1095,7 +1010,10 @@ enum UsageLoader {
                 if let d = cal.date(from: c),
                    let shifted = cal.date(byAdding: .hour, value: hourOffset, to: d),
                    shifted > now {
-                    candidates.append(shifted)
+                    let hour = cal.component(.hour, from: shifted)
+                    if quietHours?.contains(hour: hour) != true {
+                        candidates.append(shifted)
+                    }
                 }
             }
         }

@@ -32,7 +32,7 @@ cp config.example.json config.json
 ./collector/install.sh
 ```
 
-既定では `~/Library/Application Support/ai-usage-widget/` に収集スクリプトと `config.json` を配置し、毎時 05・15・25・35・45・55 分に実行する LaunchAgent を登録します。別の場所で管理している設定ファイルを適用する場合は、パスを引数に渡します。
+既定では `~/Library/Application Support/ai-usage-widget/` に収集スクリプトと `config.json` を配置し、毎時 00・10・20・30・40・50 分に実行する LaunchAgent を登録します（`config.json` の `quiet_hours` で指定した時間帯は停止）。別の場所で管理している設定ファイルを適用する場合は、パスを引数に渡します。
 
 ```sh
 ./collector/install.sh /path/to/your/config.json
@@ -91,6 +91,21 @@ python3 "$HOME/Library/Application Support/ai-usage-widget/collect.py"
 
 特定のモデル枠を表示・保存対象から除きたい場合は、`antigravity` 項目の `exclude_bucket_prefixes` に前方一致の接頭辞を配列で指定します（例: `["3p-"]`）。
 
+### Orca で管理する Antigravity アカウントの指定
+
+Orca に登録した Antigravity アカウントの利用枠を表示する場合は、`antigravity` 項目の `orca_account` にアカウント ID かメールアドレスを指定します。指定すると収集スクリプトは `agy` を起動せず、起動中の Orca から利用枠を読み取ります。Orca 側の利用枠が古い場合は、Orca が再取得を試みます。アカウント ID は `orca account list --agent antigravity` で確認できます。
+
+### 収集を停止する時間帯の指定
+
+`config.json` の `quiet_hours` に開始時（`start`: 0〜23）と終了時（`end`: 0〜24）を指定すると、その時間帯は定期収集を停止し、ウィジェットは利用枠のリセット直後にだけ表示を更新します。日をまたぐ指定（例: `23`〜`7`）にも対応し、`null` にすると24時間実行します。`0`〜`24` のように24時間すべてを止める指定はできません。変更後は `./collector/install.sh` を再実行して LaunchAgent へ反映します。ウィジェット側は再ビルドなしで新しい設定を読み込みます。
+
+```json
+"quiet_hours": {
+  "start": 2,
+  "end": 8
+}
+```
+
 ### 保存先や Bundle ID を変える
 
 環境変数でデータ保存先やアプリ識別子を変更できます。ウィジェットのサンドボックス権限も `DATA_DIR_REL` に合わせて自動生成されます。
@@ -103,4 +118,13 @@ LAUNCHAGENT_LABEL="local.my-ai-usage-collector" \
 DATA_DIR_REL="Library/Application Support/my-ai-usage" \
 APP_BUNDLE_ID="local.my-ai-usage-widget" \
 ./widget/build.sh
+```
+
+### ビルド済みのアプリをほかの Mac へ配る
+
+同じソースと設定でビルドしたアプリを zip にまとめておくと、配る先ではビルドせずに配置・登録できます。zip はアプリ（既定名は `AI Usage.app`）を最上位に含む形で作り、配る先で `AI_USAGE_WIDGET_ARCHIVE` に zip のパスを指定して `./widget/build.sh` を実行します。CPU の種類、ソース、`APP_NAME`・`APP_BUNDLE_ID`・`DATA_DIR_REL` のいずれかが異なる zip は、配置せずにエラーで止まります。配る先に同じ条件でビルドしたアプリがすでにある場合は、zip を使わずに終了します。
+
+```sh
+ditto -c -k --keepParent "/Applications/AI Usage.app" ai-usage-widget.zip
+AI_USAGE_WIDGET_ARCHIVE="$PWD/ai-usage-widget.zip" ./widget/build.sh
 ```

@@ -1,3 +1,4 @@
+// WidgetKit extension: timeline provider and the medium, large and extra large layouts.
 import WidgetKit
 import SwiftUI
 
@@ -47,8 +48,9 @@ struct AIUsageWidgetView: View {
 
     private var extraLargeBody: some View {
         let (leftCards, rightCards) = splitColumns(entry.snapshot.cards)
+        let compact = max(leftCards.count, rightCards.count) >= 3
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: compact ? 6.5 : 8) {
             HStack(alignment: .center) {
                 Text("AI利用枠")
                     .font(.system(size: 15, weight: .semibold))
@@ -58,17 +60,17 @@ struct AIUsageWidgetView: View {
             }
 
             HStack(alignment: .top, spacing: 12) {
-                VStack(spacing: 8.5) {
+                VStack(spacing: compact ? 6.5 : 8.5) {
                     ForEach(leftCards) { card in
-                        AccountCardView(card: card)
+                        AccountCardView(card: card, compact: compact)
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity)
 
-                VStack(spacing: 8.5) {
+                VStack(spacing: compact ? 6.5 : 8.5) {
                     ForEach(rightCards) { card in
-                        AccountCardView(card: card)
+                        AccountCardView(card: card, compact: compact)
                     }
                     Spacer(minLength: 0)
                 }
@@ -76,7 +78,7 @@ struct AIUsageWidgetView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, compact ? 10 : 12)
     }
 
     // MARK: Large (~344x344): airy native-style sectioned list with clear hierarchy
@@ -84,55 +86,64 @@ struct AIUsageWidgetView: View {
     private var largeBody: some View {
         let cards = entry.snapshot.cards
         let commonFetched = dominantFetchedTimestamp(in: cards)
+        let totalRows = cards.reduce(0) { $0 + max($1.rows.count, 1) }
+        let dense = cards.count > 5 || totalRows > 10
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text("AI利用枠")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: dense ? 12 : 13, weight: .semibold))
                     .foregroundStyle(UsagePalette.textPrimary)
                 Spacer()
                 if let commonFetched {
                     Text(commonFetched)
-                        .font(.system(size: 11))
+                        .font(.system(size: dense ? 10 : 10.5))
                         .foregroundStyle(UsagePalette.textMuted)
                         .monospacedDigit()
                 }
             }
-            .padding(.bottom, 8)
+            .padding(.bottom, dense ? 3 : 5)
 
             ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
                 if index > 0 {
                     Rectangle()
                         .fill(UsagePalette.divider)
                         .frame(height: 1)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, dense ? 2 : 3.5)
                 }
-                largeSection(card, hideTimestampIfMatches: commonFetched)
+                largeSection(card, hideTimestampIfMatches: commonFetched, dense: dense)
             }
 
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.horizontal, dense ? 14 : 15)
+        .padding(.vertical, dense ? 8 : 10)
     }
 
     // MARK: Medium (~344x164): one key row per service
 
     private var mediumBody: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(entry.snapshot.cards.prefix(5)) { card in
-                mediumSummaryRow(card)
+        let cards = entry.snapshot.cards
+        let compact = cards.count > 5
+
+        return VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+            ForEach(cards) { card in
+                mediumSummaryRow(card, compact: compact)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, compact ? 14 : 16)
+        .padding(.vertical, compact ? 9 : 14)
     }
 
     // MARK: Section & compact helpers
 
+    // Splits cards into two columns with roughly equal estimated heights.
     private func splitColumns(_ cards: [AccountCardModel]) -> ([AccountCardModel], [AccountCardModel]) {
         guard cards.count > 1 else { return (cards, []) }
-        let weights = cards.map { max($0.rows.count, 1) + 1 }
+        let weights = cards.map { card in
+            let noteCount = card.rows.filter { $0.subNote != nil }.count + card.footerNotes.count
+            return max(card.rows.count, 1) + noteCount + 1
+        }
         let total = weights.reduce(0, +)
         var bestSplit = 1
         var bestDiff = Int.max
@@ -156,19 +167,21 @@ struct AIUsageWidgetView: View {
         return counts.max(by: { $0.value < $1.value })?.key
     }
 
-    private func largeSection(_ card: AccountCardModel, hideTimestampIfMatches common: String?) -> some View {
+    // Renders one account section of the large widget; dense tightens spacing for long content.
+    private func largeSection(_ card: AccountCardModel, hideTimestampIfMatches common: String?, dense: Bool) -> some View {
         let showTimestamp = !card.timestampText.isEmpty && card.timestampText != common
 
-        return VStack(alignment: .leading, spacing: 3.5) {
+        return VStack(alignment: .leading, spacing: dense ? 1.5 : 2.5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(card.title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: dense ? 11.5 : 12.5, weight: .medium))
                     .foregroundStyle(UsagePalette.textPrimary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
                 if showTimestamp {
                     Text(card.timestampText)
-                        .font(.system(size: 11))
+                        .font(.system(size: dense ? 10 : 10.5))
                         .foregroundStyle(UsagePalette.textMuted)
                         .monospacedDigit()
                         .lineLimit(1)
@@ -177,31 +190,31 @@ struct AIUsageWidgetView: View {
 
             if let err = card.errorMessage {
                 Text(err)
-                    .font(.system(size: 12))
+                    .font(.system(size: dense ? 10.5 : 11.5))
                     .foregroundStyle(UsagePalette.amber)
                     .lineLimit(1)
             } else {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: dense ? 1.5 : 2) {
                     ForEach(card.rows) { row in
-                        HStack(spacing: 8) {
+                        HStack(spacing: dense ? 7 : 8) {
                             Text(row.label)
-                                .font(.system(size: 12.5))
+                                .font(.system(size: dense ? 11 : 12))
                                 .foregroundStyle(UsagePalette.textSecondary)
-                                .frame(width: 86, alignment: .leading)
+                                .frame(width: dense ? 80 : 84, alignment: .leading)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.88)
-                            QuotaBarView(percent: row.percent, kind: row.barKind, height: 6)
+                                .minimumScaleFactor(0.85)
+                            QuotaBarView(percent: row.percent, kind: row.barKind, height: dense ? 5 : 5.5)
                             Text(row.percentText)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(size: dense ? 11.5 : 12.5, weight: .semibold))
                                 .foregroundStyle(percentColor(for: row.barKind))
                                 .monospacedDigit()
-                                .frame(width: 47, alignment: .trailing)
+                                .frame(width: dense ? 40 : 44, alignment: .trailing)
                                 .lineLimit(1)
                             Text(shortReset(row.resetText))
-                                .font(.system(size: 11))
+                                .font(.system(size: dense ? 10 : 10.5))
                                 .foregroundStyle(UsagePalette.textMuted)
                                 .monospacedDigit()
-                                .frame(width: 72, alignment: .trailing)
+                                .frame(width: dense ? 68 : 72, alignment: .trailing)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
@@ -212,37 +225,38 @@ struct AIUsageWidgetView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func mediumSummaryRow(_ card: AccountCardModel) -> some View {
+    // Renders one account as a single headline row in the medium widget.
+    private func mediumSummaryRow(_ card: AccountCardModel, compact: Bool) -> some View {
         let primary = pickHeadlineRow(card)
-        return HStack(spacing: 8) {
+        return HStack(spacing: compact ? 7 : 8) {
             Text(card.shortTitle)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: compact ? 12 : 13, weight: .medium))
                 .foregroundStyle(UsagePalette.textPrimary)
-                .frame(width: 92, alignment: .leading)
+                .frame(width: compact ? 98 : 92, alignment: .leading)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.75)
 
             if let row = primary {
-                QuotaBarView(percent: row.percent, kind: row.barKind, height: 6)
+                QuotaBarView(percent: row.percent, kind: row.barKind, height: compact ? 5.5 : 6)
                 Text(row.percentText)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
                     .foregroundStyle(percentColor(for: row.barKind))
                     .monospacedDigit()
-                    .frame(width: 46, alignment: .trailing)
+                    .frame(width: compact ? 42 : 46, alignment: .trailing)
                     .lineLimit(1)
                 Text(shortReset(row.resetText))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: compact ? 11 : 11.5))
                     .foregroundStyle(UsagePalette.textMuted)
                     .monospacedDigit()
-                    .frame(width: 74, alignment: .trailing)
+                    .frame(width: compact ? 70 : 74, alignment: .trailing)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             } else {
-                QuotaBarView(percent: nil, kind: .unknown, height: 6)
+                QuotaBarView(percent: nil, kind: .unknown, height: compact ? 5.5 : 6)
                 Text("未取得")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: compact ? 11 : 11.5))
                     .foregroundStyle(UsagePalette.textMuted)
-                    .frame(width: 128, alignment: .trailing)
+                    .frame(width: compact ? 120 : 128, alignment: .trailing)
             }
         }
         .frame(maxHeight: .infinity)
