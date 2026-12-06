@@ -1,3 +1,5 @@
+# Files kept out of Git: personal config, runtime data and build artifacts
+
 # Local personal configuration (keep custom labels/accounts out of Git)
 config.json
 
@@ -5,7 +7,7 @@ config.json
 ai-usage.json
 antigravity-quota.json
 heartbeat.json
-collector.log
+*.log
 copilot-raw.txt
 locks/
 workdir/

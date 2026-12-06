@@ -1,3 +1,4 @@
+// Shared SwiftUI views for usage cards: palette, progress bars, legend and rows.
 import SwiftUI
 
 // MARK: - Theme palette
@@ -129,18 +130,19 @@ struct UsageLegendView: View {
 
 struct AccountCardView: View {
     let card: AccountCardModel
+    let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: compact ? 5.5 : 7) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(headerTitle)
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(.system(size: compact ? 13.5 : 14.5, weight: .semibold))
                     .foregroundStyle(UsagePalette.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
                 Text(card.timestampText)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: compact ? 11 : 11.5))
                     .foregroundStyle(UsagePalette.textMuted)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -148,12 +150,12 @@ struct AccountCardView: View {
 
             if let err = card.errorMessage {
                 Text(err)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: compact ? 11.5 : 12.5))
                     .foregroundStyle(UsagePalette.amber)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: compact ? 4.5 : 6) {
                     ForEach(card.rows) { row in
-                        QuotaRowView(row: row)
+                        QuotaRowView(row: row, compact: compact)
                     }
                 }
             }
@@ -162,7 +164,7 @@ struct AccountCardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(card.footerNotes, id: \.self) { note in
                         Text(note)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: compact ? 10 : 10.5))
                             .foregroundStyle(UsagePalette.textMuted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -171,7 +173,7 @@ struct AccountCardView: View {
             }
         }
         .padding(.horizontal, 13)
-        .padding(.vertical, 8.5)
+        .padding(.vertical, compact ? 6.5 : 8.5)
         .fixedSize(horizontal: false, vertical: true)
         .background(
             RoundedRectangle(cornerRadius: 12)
@@ -193,40 +195,41 @@ struct AccountCardView: View {
 
 struct QuotaRowView: View {
     let row: QuotaRowModel
+    let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: compact ? 1.5 : 2) {
             HStack(alignment: .center, spacing: 8) {
                 Text(row.label)
-                    .font(.system(size: 13))
+                    .font(.system(size: compact ? 12.5 : 13))
                     .foregroundStyle(UsagePalette.textSecondary)
-                    .frame(width: 92, alignment: .leading)
+                    .frame(width: compact ? 86 : 92, alignment: .leading)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
-                QuotaBarView(percent: row.percent, kind: row.barKind, height: 6.5)
+                QuotaBarView(percent: row.percent, kind: row.barKind, height: compact ? 6 : 6.5)
 
                 Text(row.percentText)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
                     .foregroundStyle(percentColor)
                     .monospacedDigit()
-                    .frame(width: 48, alignment: .trailing)
+                    .frame(width: compact ? 45 : 48, alignment: .trailing)
                     .lineLimit(1)
 
                 Text(compactResetText)
-                    .font(.system(size: 12))
+                    .font(.system(size: compact ? 11.5 : 12))
                     .foregroundStyle(UsagePalette.textMuted)
                     .monospacedDigit()
-                    .frame(width: 82, alignment: .trailing)
+                    .frame(width: compact ? 78 : 82, alignment: .trailing)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
 
             if let note = row.subNote {
                 Text(note)
-                    .font(.system(size: 11))
+                    .font(.system(size: compact ? 10 : 11))
                     .foregroundStyle(UsagePalette.textMuted)
-                    .padding(.leading, 100)
+                    .padding(.leading, compact ? 94 : 100)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

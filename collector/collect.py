@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""公式CLIから設定ファイルで指定したアカウントの利用枠を収集し、JSONへ保存する。"""
+"""公式CLIから設定ファイルで指定したアカウントの利用枠を収集し、ai-usage.json へ保存する。"""
 
 import argparse
 import codecs
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import errno
 import fcntl
 import json
 import math
@@ -20,25 +19,27 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 
-COLLECTOR_VERSION = 41
 DEFAULT_DATA_DIR = os.path.expanduser("~/Library/Application Support/ai-usage-widget")
 DEFAULT_WIDGET_APP_EXEC = "/Applications/AI Usage.app/Contents/MacOS/AIUsage"
 DATA_DIR = DEFAULT_DATA_DIR
 OUT_PATH = os.path.join(DATA_DIR, "ai-usage.json")
-ANTIGRAVITY_QUOTA_PATH = os.path.join(DATA_DIR, "antigravity-quota.json")
 LOG_PATH = os.path.join(DATA_DIR, "collector.log")
-HEARTBEAT_PATH = os.path.join(DATA_DIR, "heartbeat.json")
 LOCK_DIR = os.path.join(DATA_DIR, "locks")
 WORKDIR = os.path.join(DATA_DIR, "workdir")
 WIDGET_APP_EXEC = DEFAULT_WIDGET_APP_EXEC
 COPILOT_WORKDIR = None
-TIMEOUT = 90  # RPC読取り・PTY観察の待機秒数
-AGY_TIMEOUT = 30  # Antigravity CLI起動時のstatusline更新待機秒数
+
+TIMEOUT = 90  # RPC読取り・PTY観察の上限秒数
+AGY_TIMEOUT = 30  # Antigravity CLI起動時のstatusLine更新待機秒数
+ORCA_TIMEOUT = 30  # Orca CLI からアカウント利用枠を取得する上限秒数
+PTY_ROWS, PTY_COLS = 120, 220
+COPILOT_PTY_ROWS, COPILOT_PTY_COLS = 50, 140
 
 DEFAULT_ACCOUNTS = [
     {
@@ -71,16 +72,34 @@ DEFAULT_ACCOUNTS = [
         "provider": "antigravity",
         "label": "Antigravity CLI",
         "short_label": "Antigravity",
+        "orca_account": None,
         "exclude_bucket_prefixes": [],
         "enabled": True,
     },
 ]
 
-# launchdのPATHにCLIの配置先が含まれないため補う。
+# launchd の PATH に CLI 配置先が含まれないため補う。
 EXTRA_PATH_DIRS = [
     os.path.expanduser("~/.local/bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    "/Applications/Orca.app/Contents/Resources/bin",
+]
+
+# 収集側が強制終了されても PTY の切断で CLI へ SIGHUP が届くよう、PTY を制御端末にしてから CLI を起動する。
+CTTY_EXEC = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\r")
+
+# 対話 CLI の初期描画を止めないため、端末照会へ最小限の応答を返す。
+QUERY_PATTERNS = [
+    (re.compile(rb"\x1b\[\?(\d+)\$p"), lambda m: b"\x1b[?" + m.group(1) + b";2$y"),
+    (re.compile(rb"\x1b\[(\d+)\$p"), lambda m: b"\x1b[" + m.group(1) + b";2$y"),
+    (re.compile(rb"\x1b\[6n"), lambda m: b"\x1b[1;1R"),
+    (re.compile(rb"\x1b\[>0?c"), lambda m: b"\x1b[>0;0;0c"),
+    (re.compile(rb"\x1b\[0?c"), lambda m: b"\x1b[?62;22c"),
+    (re.compile(rb"\x1b\[\?u"), lambda m: b"\x1b[?0u"),
+    (re.compile(rb"\x1b\[>q"), lambda m: b"\x1bP>|xterm-256color\x1b\\"),
 ]
 
 
@@ -104,9 +123,8 @@ def now_local():
 
 
 def load_config(config_path=None):
-    """設定ファイルを読み込み、データ保存先と対象アカウント一覧を初期化する。"""
-    global DATA_DIR, OUT_PATH, ANTIGRAVITY_QUOTA_PATH, LOG_PATH, HEARTBEAT_PATH
-    global LOCK_DIR, WORKDIR, WIDGET_APP_EXEC, COPILOT_WORKDIR
+    """設定ファイルを読み込んで保存先などを設定し、有効アカウント一覧を返す。"""
+    global DATA_DIR, OUT_PATH, LOG_PATH, LOCK_DIR, WORKDIR, WIDGET_APP_EXEC, COPILOT_WORKDIR
 
     env_data_dir = os.environ.get("AI_USAGE_DATA_DIR")
     initial_data_dir = os.path.expanduser(env_data_dir) if env_data_dir else DEFAULT_DATA_DIR
@@ -131,9 +149,7 @@ def load_config(config_path=None):
     data_dir = env_data_dir or raw.get("data_dir") or DEFAULT_DATA_DIR
     DATA_DIR = os.path.expanduser(str(data_dir))
     OUT_PATH = os.path.join(DATA_DIR, "ai-usage.json")
-    ANTIGRAVITY_QUOTA_PATH = os.path.join(DATA_DIR, "antigravity-quota.json")
     LOG_PATH = os.path.join(DATA_DIR, "collector.log")
-    HEARTBEAT_PATH = os.path.join(DATA_DIR, "heartbeat.json")
     LOCK_DIR = os.path.join(DATA_DIR, "locks")
     WORKDIR = os.path.join(DATA_DIR, "workdir")
     WIDGET_APP_EXEC = os.path.expanduser(
@@ -165,16 +181,13 @@ def load_config(config_path=None):
         if provider not in valid_providers:
             raise ValueError(f"unsupported provider for {account_id}: {provider!r}")
         seen_ids.add(account_id)
-        label = entry.get("label") or account_id
-        short_label = entry.get("short_label") or label
+        label = str(entry.get("label") or account_id)
+        short_label = str(entry.get("short_label") or label)
         normalized = dict(entry)
-        normalized["id"] = account_id
-        normalized["provider"] = provider
-        normalized["label"] = str(label)
-        normalized["short_label"] = str(short_label)
+        normalized.update(id=account_id, provider=provider, label=label, short_label=short_label)
         accounts.append(normalized)
 
-    return resolved_config if os.path.isfile(resolved_config) else None, accounts
+    return accounts
 
 
 def log(msg):
@@ -182,8 +195,8 @@ def log(msg):
     line = f"[{now_local().isoformat(timespec='seconds')}] {msg}"
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
     except OSError:
         pass
 
@@ -192,65 +205,31 @@ def write_json(path, payload):
     """JSONを一時ファイルに書き終えてから保存先を置き換える。"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
 
-def write_heartbeat(started_at, done_ids, status, total=0):
-    """結果JSONの更新と別に、収集の開始時刻・進捗・完了状態を記録する。"""
-    hb = {
-        "collector_version": COLLECTOR_VERSION,
-        "started_at": started_at,
-        "updated_at": now_local().isoformat(timespec="seconds"),
-        "status": status,
-        "total": total,
-        "completed": list(done_ids),
-    }
-    try:
-        write_json(HEARTBEAT_PATH, hb)
-    except OSError:
-        pass
-
-
-def blank(account_id, label, provider=None, short_label=None):
-    """アカウントの未取得結果を作る。"""
+def blank_account(account_id, label, provider, short_label=None):
+    """取得失敗の状態で、出力するアカウント項目の雛形を作る。"""
     item = {
         "id": account_id,
+        "provider": provider,
         "label": label,
+        "short_label": short_label or label,
         "plan": None,
         "status": "failed",
-        "fetched_at": now_local().isoformat(timespec="seconds"),
+        "fetched_at": None,
         "windows": [],
         "credits": [],
-        "metadata": {"plan": "not_observed", "credits": "not_observed",
-                     "resets": "not_observed"},
-        "details_complete": False,
         "error": None,
     }
-    if provider:
-        item["provider"] = provider
-    if short_label:
-        item["short_label"] = short_label
     return item
 
 
-def metadata_status(acct, plan, credits, resets):
-    """入力での確認状態を記録し、提供側の未表示とは区別する。"""
-    acct["metadata"] = {"plan": plan, "credits": credits, "resets": resets}
-    acct["details_complete"] = (acct["status"] == "ok"
-                                and all(v == "observed" for v in acct["metadata"].values()))
-
-
-def reset_status(windows, missing="not_observed"):
-    """取得した枠のリセット情報が揃っているかを返す。"""
-    found = sum(bool(w.get("resets_at") or w.get("reset_text")) for w in windows)
-    return "observed" if windows and found == len(windows) else "partial" if found else missing
-
-
-def screen_plan(text, account_id):
-    """明示されたプラン欄と既知の起動見出しだけを受け付ける。"""
-    if account_id == "claude-code":
+def screen_plan(text, provider):
+    """明示されたプラン欄と既知の起動見出しからプラン名を取り出す。"""
+    if provider == "claude":
         brand = "Claude"
         paid_tiers = r"Pro|Max(?:\s+(?:5x|20x))?|Team|Enterprise"
     else:
@@ -265,44 +244,17 @@ def screen_plan(text, account_id):
         field = re.match(r"(?:Plan|Subscription|Account plan)\s*[:：]\s*(.*)$", line, re.I)
         if field:
             value = field.group(1).strip()
-            if re.search(r"\d(?:\.\d+)?\s*%\s*used\b", value, re.I):
-                continue
-            match = re.fullmatch(r"(" + names + r")(?:\s+(?:account|plan))?", value, re.I)
-            explicit = (match.group(1), "observed") if match else (None, "unsupported_format")
+            if not re.search(r"\d(?:\.\d+)?\s*%\s*used\b", value, re.I):
+                match = re.fullmatch(r"(" + names + r")(?:\s+(?:account|plan))?", value, re.I)
+                explicit = match.group(1) if match else None
         if re.search(r"\b(?:upgrade|switch|choose|try|available)\b", line, re.I):
             continue
         match = re.search(r"(?:^|[·|])\s*(" + branded + r")(?:\s+account)?\s*$", line, re.I)
-        if not match and account_id == "claude-code":
+        if not match and provider == "claude":
             match = re.search(rf"(?:^|[·|])\s*({paid_tiers})\s+account\s*$", line, re.I)
         if match:
-            banner = (match.group(1), "observed")
-    return explicit or banner or getattr(text, "startup_plans", {}).get(
-        account_id, (None, "not_observed"))
-
-
-class UsageText(str):
-    """本文と、起動画面から許可したプラン項目だけを渡す。"""
-
-    def __new__(cls, body, startup_plans):
-        """本文に起動画面のプラン項目を添えて生成する。"""
-        value = super().__new__(cls, body)
-        value.startup_plans = startup_plans
-        return value
-
-
-def credit_amounts(name, used, total, unit):
-    """表示された数量を保持し、総枠0を欠落や枠なしに変換しない。"""
-    try:
-        used = Decimal(used.replace(",", ""))
-        total = Decimal(total.replace(",", ""))
-    except InvalidOperation:
-        return None
-    if not used.is_finite() or not total.is_finite() or used < 0 or total < 0:
-        return None
-    percent = None if total == 0 else float(max(Decimal(0), (total - used) / total * 100))
-    return {"name": name, "used": format(used, "f"), "total": format(total, "f"),
-            "unit": unit, "remaining_percent": percent,
-            "state": "zero_total" if total == 0 else "observed"}
+            banner = match.group(1)
+    return explicit or banner
 
 
 def screen_reset(text):
@@ -311,412 +263,111 @@ def screen_reset(text):
     return matches[-1].group(0).strip() if matches else None
 
 
-class CleanupError(RuntimeError):
-    """取得専用プロセスの終了を確認できなかったことを示す。"""
-
-    def __init__(self, code, **diagnostics):
-        """既存のエラー値と、終了確認の限定した診断項目を保持する。"""
-        super().__init__(code)
-        self.diagnostics = diagnostics
-        self.confirmation_diagnostics = None
-
-
-def owned_group_gone(pid):
-    """直子を回収した後に、元のプロセスグループが消滅したか確認する。"""
+def credit_amounts(name, used, total, unit):
+    """表示された数量を保持し、総枠0を欠落や枠なしに変換しない。"""
     try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError as exc:
-        raise CleanupError(
-            "cleanup_unconfirmed", stage="probe_group", syscall="killpg",
-            signal=0, errno=exc.errno, child_reaped=True) from exc
-    return False
+        used_dec = Decimal(used.replace(",", ""))
+        total_dec = Decimal(total.replace(",", ""))
+    except InvalidOperation:
+        return None
+    if not used_dec.is_finite() or not total_dec.is_finite() or used_dec < 0 or total_dec < 0:
+        return None
+    percent = None if total_dec == 0 else float(max(Decimal(0), (total_dec - used_dec) / total_dec * 100))
+    return {
+        "name": name,
+        "used": format(used_dec, "f"),
+        "total": format(total_dec, "f"),
+        "unit": unit,
+        "remaining_percent": percent,
+        "state": "zero_total" if total_dec == 0 else "observed",
+    }
 
 
-# Codex RPC
+# プロセス・PTY 制御
 
-def parse_codex_result(acct, result, exclude_limit_ids=()):
-    """許可された利用枠だけをmapまたは単一snapshotから抽出する。"""
-    if not isinstance(result, dict):
-        return False
-    limits = result.get("rateLimitsByLimitId")
-    if isinstance(limits, dict) and limits:
-        entries = list(limits.items())
-    else:
-        snapshot = result.get("rateLimits")
-        if not isinstance(snapshot, dict):
-            return False
-        entries = [(snapshot.get("limitId"), snapshot)]
-    excluded = [
-        re.sub(r"[^a-z0-9]", "", str(item).lower())
-        for item in (exclude_limit_ids or ())
-        if item
-    ]
-    plan = None
-    windows = []
-    credits = []
-    credit_states = []
-    for limit_id, entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        identifiers = (limit_id, entry.get("limitId"))
-        if excluded and any(
-                ex in re.sub(r"[^a-z0-9]", "", str(value).lower())
-                for value in identifiers if value is not None
-                for ex in excluded):
-            continue
-        if plan is None and isinstance(entry.get("planType"), str):
-            plan = entry["planType"]
-        identity = entry.get("limitName") or entry.get("limitId") or limit_id
-        if "credits" not in entry:
-            credit_states.append("not_returned")
-        elif entry["credits"] is None:
-            credit_states.append("null")
-        else:
-            value = entry["credits"]
-            if (not isinstance(value, dict)
-                    or not isinstance(value.get("hasCredits"), bool)
-                    or not isinstance(value.get("unlimited"), bool)
-                    or ("balance" in value and value["balance"] is not None
-                        and not isinstance(value["balance"], str))):
-                credit_states.append("unsupported_format")
-            else:
-                item = {"name": identity or "credits", "has_credits": value["hasCredits"],
-                        "unlimited": value["unlimited"]}
-                if "balance" in value:
-                    item["balance"] = value["balance"]
-                credits.append(item)
-                credit_states.append("observed")
-        for slot in ("primary", "secondary"):
-            w = entry.get(slot)
-            if not isinstance(w, dict) or w.get("usedPercent") is None:
-                continue
-            used = w["usedPercent"]
-            if (isinstance(used, bool) or not isinstance(used, (int, float))
-                    or not math.isfinite(used)):
-                return False
-            # 公式プロトコルは範囲を保証しないため、公式TUIと同じく0〜100に収める。
-            window = {"name": f"{identity}/{slot}" if identity else slot,
-                      "remaining_percent": min(100, max(0, 100 - used))}
-            duration = w.get("windowDurationMins")
-            if (isinstance(duration, (int, float))
-                    and not isinstance(duration, bool) and duration > 0):
-                window["duration_mins"] = duration
-            reset = w.get("resetsAt")
-            if reset is not None:
-                if isinstance(reset, bool) or not isinstance(reset, (int, float)):
-                    return False
-                try:
-                    window["resets_at"] = datetime.fromtimestamp(
-                        reset).astimezone().isoformat(timespec="seconds")
-                except (OverflowError, OSError, ValueError):
-                    return False
-            windows.append(window)
-    if not windows and not credits:
-        return False
-    acct["plan"] = plan
-    acct["windows"] = windows
-    acct["credits"] = credits
-    state = ("observed" if credit_states and all(s == "observed" for s in credit_states)
-             else "unsupported_format" if "unsupported_format" in credit_states
-             else "partial" if credits else credit_states[0] if credit_states else "not_returned")
-    metadata_status(acct, "observed" if plan else "not_returned", state,
-                    reset_status(windows, "not_returned"))
-    return True
-
-
-def wait_codex_group(proc, deadline):
-    """Popenだけで直子を回収し、回収後に元グループの消滅を確認する。"""
-    while True:
-        try:
-            reaped = proc.poll() is not None
-        except OSError as exc:
-            raise CleanupError(
-                "cleanup_unconfirmed", stage="reap_child", syscall="waitpid",
-                signal=None, errno=exc.errno, child_reaped=False) from exc
-        if reaped and owned_group_gone(proc.pid):
-            return True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(0.1, remaining))
-
-
-def stop_codex_process(proc, seconds=3):
-    """専用CodexのEOF終了を待ち、未回収の自作グループだけを停止する。"""
-    if proc.pid <= 1 or proc.pid == os.getpgrp():
-        raise CleanupError("invalid_owned_group")
-    try:
-        proc.stdin.close()
-    except (BrokenPipeError, OSError):
-        pass
-    started = time.monotonic()
-    deadline = started + 2 * seconds
-    if wait_codex_group(proc, min(deadline, started + 0.5)):
-        return
-    for phase, sig in enumerate((signal.SIGTERM, signal.SIGKILL), start=1):
-        if proc.poll() is not None:
-            if wait_codex_group(proc, deadline):
-                return
-            break
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        except OSError as exc:
-            failure = CleanupError(
-                "cleanup_unconfirmed", stage="signal_group", syscall="killpg",
-                signal=int(sig), errno=exc.errno, child_reaped=False)
-            if exc.errno == errno.EPERM and wait_codex_group(proc, deadline):
-                return
-            raise failure from exc
-        if wait_codex_group(proc, min(deadline, started + phase * seconds)):
-            return
-    raise CleanupError(
-        "cleanup_timeout", stage="wait_group", syscall=None, signal=None,
-        errno=None, child_reaped=proc.returncode is not None)
-
-
-def fetch_codex(account_id, label, cli="codex", codex_home=None,
-                use_login_shell=False, exclude_limit_ids=()):
-    """Codex CLI の app-server へ読み取り専用RPCを送り、残量を抽出する。"""
-    acct = blank(account_id, label, provider="codex")
-    acct["fetched_at"] = None
-    if not isinstance(cli, str) or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", cli):
-        acct["error"] = "cli_missing"
-        return acct
-    # 親環境からの予期しない CODEX_HOME 継承を避け、設定された場合だけ明示指定する。
-    env = {k: v for k, v in os.environ.items() if k != "CODEX_HOME"}
-    if codex_home:
-        env["CODEX_HOME"] = os.path.expanduser(str(codex_home))
-    if use_login_shell:
-        cmd = ["zsh", "-ic", f"{cli} app-server --listen stdio://"]
-    else:
-        cmd = [resolve_cli(cli), "app-server", "--listen", "stdio://"]
-    try:
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, start_new_session=True, env=env)
-    except FileNotFoundError:
-        acct["error"] = "cli_missing"
-        return acct
-    except OSError:
-        acct["error"] = "io_error"
-        return acct
-
-    pending = b""
-
-    def send(obj):
-        """読み取り専用RPCのJSONを送る。"""
-        proc.stdin.write((json.dumps(obj) + "\n").encode())
-        proc.stdin.flush()
-
-    def read_until(want_id, deadline):
-        """部分行を保持し、期限内だけ指定IDのRPC応答を待つ。"""
-        nonlocal pending
-        while True:
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                try:
-                    msg = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if isinstance(msg, dict) and msg.get("id") == want_id:
-                    return msg
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            ready, _, _ = select.select([proc.stdout], [], [], remaining)
-            if not ready:
-                raise TimeoutError
-            chunk = os.read(proc.stdout.fileno(), 65536)
-            if not chunk:
-                raise EOFError
-            pending += chunk
-            if len(pending) > 1048576:
-                raise ValueError("rpc_response_too_large")
-
-    try:
-        deadline = time.monotonic() + TIMEOUT
-        send({
-            "id": 1, "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "usage-check", "version": "1.0"},
-                "capabilities": {"experimentalApi": False},
-            },
-        })
-        initialized = read_until(1, deadline)
-        if "error" in initialized or not isinstance(initialized.get("result"), dict):
-            acct["error"] = "rpc_error"
-        else:
-            send({"method": "initialized", "params": {}})
-            send({
-                "id": 2, "method": "account/rateLimits/read",
-                "params": {
-                    "supportsLunaReserve": False,
-                    "excludeResetCreditDetails": True,
-                },
-            })
-            resp = read_until(2, deadline)
-            received_at = now_local().isoformat(timespec="seconds")
-            if "error" in resp:
-                acct["error"] = "rpc_error"
-            elif not parse_codex_result(acct, resp.get("result"), exclude_limit_ids=exclude_limit_ids):
-                acct["error"] = "parse_failed"
-            else:
-                acct["fetched_at"] = received_at
-    except TimeoutError:
-        acct["error"] = "timeout"
-    except (EOFError, BrokenPipeError, OSError):
-        acct["error"] = "io_error"
-    except (ValueError, TypeError):
-        acct["error"] = "parse_failed"
-    finally:
-        try:
-            stop_codex_process(proc)
-        except CleanupError as exc:
-            acct["error"] = str(exc)
-        finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-    if acct["error"] is None:
-        acct["status"] = "ok"
-        acct["details_complete"] = all(v == "observed" for v in acct["metadata"].values())
-    else:
-        acct.update(plan=None, windows=[], credits=[], fetched_at=None)
-        metadata_status(acct, "unconfirmed", "unconfirmed", "unconfirmed")
-    return acct
-
-
-# Claude / Copilot PTY
-
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\r")
-
-
-class CleanupState:
-    """今回生成した直子のPIDと回収状態を終了処理全体で共有する。"""
-
-    def __init__(self, pid):
-        """forkで得た直子のPIDを、元の専用PGIDとして保持する。"""
-        self.pid = pid
-        self.reaped = False
-        self.pty_fd = None
-
-
-def drain_owned_pty(state):
-    """自作PTYから有限量を読み捨て、排出が進んだかを返す。"""
-    if state.pty_fd is None:
+def drain_pty(fd):
+    """PTY に溜まった出力を読み捨て、読めたかどうかを返す。"""
+    if fd is None:
         return False
     drained = False
     for _ in range(8):
         try:
-            if not os.read(state.pty_fd, 8192):
+            if not os.read(fd, 8192):
                 return drained
             drained = True
-        except OSError as exc:
-            if exc.errno in (errno.EIO, errno.EAGAIN, errno.EWOULDBLOCK):
-                return drained
-            raise CleanupError(
-                "cleanup_unconfirmed", stage="drain_pty", syscall="read",
-                signal=None, errno=exc.errno, child_reaped=state.reaped) from exc
+        except OSError:
+            return drained
     return drained
 
 
-def reap_owned_child(state):
-    """今回の直子だけを回収し、停止状態やECHILDを終了と誤認しない。"""
-    drained = drain_owned_pty(state)
-    if state.reaped:
-        return drained
+def process_group_gone(pgid):
+    """プロセスグループが消えたかを判定する。"""
     try:
-        pid, status = os.waitpid(state.pid, os.WNOHANG)
-    except OSError as exc:
-        raise CleanupError(
-            "cleanup_unconfirmed", stage="reap_child", syscall="waitpid",
-            signal=None, errno=exc.errno, child_reaped=state.reaped) from exc
-    if pid == state.pid and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
-        state.reaped = True
-    return drained
+        os.killpg(pgid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
 
 
-def wait_owned_group(state, deadline):
-    """直子回収後にだけ元グループを照会し、両方の完了を確認する。"""
+def wait_process_group(proc, deadline, pty_fd=None):
+    """期限まで PTY の出力を読み捨てながら、直子の終了とグループの消滅を待つ。"""
     while True:
-        drained = reap_owned_child(state)
-        if state.reaped and owned_group_gone(state.pid):
+        drained = drain_pty(pty_fd)
+        if proc.poll() is not None and process_group_gone(proc.pid):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
         if not drained:
-            time.sleep(min(0.1, remaining))
+            time.sleep(min(0.05, remaining))
 
 
-def stop_owned_group(state, seconds=3):
-    """今回起動した専用グループだけを終了し、残存・権限エラーを隠さない。"""
-    if state.pid <= 1 or state.pid == os.getpgrp():
-        raise CleanupError("invalid_owned_group")
-    started = time.monotonic()
-    deadline = started + 2 * seconds
-    for phase, sig in enumerate((signal.SIGTERM, signal.SIGKILL), start=1):
-        reap_owned_child(state)
-        if state.reaped:
-            if wait_owned_group(state, deadline):
-                return
-            break
+def stop_process(proc, pty_fd=None, grace=0.3, timeout=3.0):
+    """専用プロセスグループを終了させ、子プロセスを回収する。"""
+    now = time.monotonic()
+    if wait_process_group(proc, now + grace, pty_fd):
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         for current in (signal.SIGCONT, sig):
-            reap_owned_child(state)
-            if state.reaped or time.monotonic() >= deadline:
-                break
             try:
-                os.killpg(state.pid, current)
-            except ProcessLookupError:
+                os.killpg(proc.pid, current)
+            except OSError:
                 pass
-            except OSError as exc:
-                failure = CleanupError(
-                    "cleanup_unconfirmed", stage="signal_group",
-                    syscall="killpg", signal=int(current), errno=exc.errno,
-                    child_reaped=state.reaped)
-                if exc.errno == errno.EPERM:
-                    try:
-                        if wait_owned_group(state, deadline):
-                            return
-                    except CleanupError as confirmation:
-                        failure.confirmation_diagnostics = confirmation.diagnostics
-                    else:
-                        failure.confirmation_diagnostics = dict(
-                            stage="wait_group", syscall=None, signal=None,
-                            errno=None, child_reaped=state.reaped)
-                raise failure from exc
-        if wait_owned_group(state, min(deadline, started + phase * seconds)):
+        if wait_process_group(proc, time.monotonic() + timeout, pty_fd):
             return
-    raise CleanupError("cleanup_timeout", stage="wait_group",
-                       syscall=None, signal=None, errno=None,
-                       child_reaped=state.reaped)
+    try:
+        proc.kill()
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
-# CLIの初期描画を進めるため、端末照会へ最小限の応答を返す。
-QUERY_PATTERNS = [
-    # DECRQMの私的モード照会へリセット状態を返す。
-    (re.compile(rb"\x1b\[\?(\d+)\$p"),
-     lambda m: b"\x1b[?" + m.group(1) + b";2$y"),
-    # DECRQMのモード照会へリセット状態を返す。
-    (re.compile(rb"\x1b\[(\d+)\$p"),
-     lambda m: b"\x1b[" + m.group(1) + b";2$y"),
-    # DSRへカーソル位置を返す。
-    (re.compile(rb"\x1b\[6n"), lambda m: b"\x1b[1;1R"),
-    # 第2DAへ端末識別情報を返す。
-    (re.compile(rb"\x1b\[>0?c"), lambda m: b"\x1b[>0;0;0c"),
-    # 第1DAへ端末識別情報を返す。
-    (re.compile(rb"\x1b\[0?c"), lambda m: b"\x1b[?62;22c"),
-    # Kitty keyboard照会へ無効状態を返す。
-    (re.compile(rb"\x1b\[\?u"), lambda m: b"\x1b[?0u"),
-    # XTVERSIONへDCS形式で端末名を返す。
-    (re.compile(rb"\x1b\[>q"),
-     lambda m: b"\x1bP>|xterm-256color\x1b\\"),
-]
+def start_pty_process(argv, workdir, rows, cols, env=None):
+    """スレッド安全な openpty + Popen で専用 PTY 上に CLI を起動する。"""
+    os.makedirs(workdir, exist_ok=True)
+    master_fd, slave_fd = pty.openpty()
+    try:
+        # CLI が入力を読まなくても書き込みで収集全体が止まらないよう、親側は非ブロッキングで扱う。
+        os.set_blocking(master_fd, False)
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", CTTY_EXEC, *argv],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            cwd=workdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        os.close(master_fd)
+        raise
+    finally:
+        os.close(slave_fd)
+    return proc, master_fd
 
 
 def answer_queries(fd, output, answered):
@@ -732,18 +383,12 @@ def answer_queries(fd, output, answered):
         answered[i] = len(matches)
 
 
-PTY_COLS = 220
-PTY_ROWS = 60
-COPILOT_PTY_ROWS = 50
-COPILOT_PTY_COLS = 140
+class PtyError(RuntimeError):
+    """PTY 取得の失敗理由を保持する。"""
 
 
-class PtyAcquisitionError(RuntimeError):
-    """終了確認済みでも取得できなかった固定理由を返す。"""
-
-
-class CopilotScreen:
-    """消去・カーソル移動を反映し、古いpromptを現在画面と区別する。"""
+class TerminalScreen:
+    """消去・カーソル移動を反映し、最新の1画面を復元する。"""
 
     def __init__(self, rows=COPILOT_PTY_ROWS, cols=COPILOT_PTY_COLS):
         """空の画面と制御シーケンスの解析状態を用意する。"""
@@ -759,6 +404,12 @@ class CopilotScreen:
         self.wrap = True
         self.scroll_top, self.scroll_bottom = 0, rows - 1
 
+    def clone_cursor_from(self, other):
+        """別の画面からカーソル位置・保存位置・スクロール範囲を写す。"""
+        self.row, self.col = other.row, other.col
+        self.saved, self.wrap = other.saved, other.wrap
+        self.scroll_top, self.scroll_bottom = other.scroll_top, other.scroll_bottom
+
     def _newline(self):
         """カーソルを次の行へ進め、スクロール範囲の末尾では内容を送る。"""
         if self.row == self.scroll_bottom:
@@ -771,11 +422,11 @@ class CopilotScreen:
         """CSIシーケンスを画面へ反映し、未対応の制御を記録する。"""
         private = params.startswith(("?", ">", "=", "<"))
         if intermediate or private:
-            if (intermediate == "$" and final == "p") or (
-                    not intermediate and final in "cnuq"):
+            if (intermediate == "$" and final == "p") or (not intermediate and final in "cnuq"):
                 return
-            if (not intermediate and final == "m" and
-                    (params == "?4" or re.fullmatch(r">4(?:;[012])?", params))):
+            if not intermediate and final == "m" and (
+                params == "?4" or re.fullmatch(r">4(?:;[012])?", params)
+            ):
                 return
             if not intermediate and final in "hl" and params.startswith("?"):
                 for mode in params[1:].split(";"):
@@ -784,7 +435,7 @@ class CopilotScreen:
                     elif mode == "6" and final == "l":
                         self.row = self.col = 0
                     elif mode in ("1", "1034", "25", "12", "2004", "1004",
-                                  "1000", "1002", "1003", "1006", "1007", "2026"):
+                                  "1000", "1002", "1003", "1006", "1007", "2026", "2031"):
                         pass
                     elif mode in ("1049", "1047", "47"):
                         self.cells = [[" "] * self.cols for _ in range(self.rows)]
@@ -817,17 +468,14 @@ class CopilotScreen:
                 self.scroll_top, self.scroll_bottom = top, bottom
                 self.row = self.col = 0
         elif final in "ABEF":
-            self.row = max(0, min(self.rows - 1,
-                                self.row + (n if final in "BE" else -n)))
+            self.row = max(0, min(self.rows - 1, self.row + (n if final in "BE" else -n)))
             if final in "EF":
                 self.col = 0
         elif final in "CD":
-            self.col = max(0, min(self.cols - 1,
-                                self.col + (n if final == "C" else -n)))
+            self.col = max(0, min(self.cols - 1, self.col + (n if final == "C" else -n)))
         elif final in "Hf":
             self.row = min(self.rows - 1, n - 1)
-            self.col = min(self.cols - 1, (values[1] or 1) - 1
-                           if len(values) > 1 else 0)
+            self.col = min(self.cols - 1, (values[1] or 1) - 1 if len(values) > 1 else 0)
         elif final == "G":
             self.col = min(self.cols - 1, n - 1)
         elif final == "d":
@@ -846,9 +494,11 @@ class CopilotScreen:
                 end = min(self.cols, self.col + 1)
                 self.cells[self.row][:end] = [" "] * end
         elif final == "K":
-            start, end = ((0, self.cols) if values[0] == 2 else
-                          (0, min(self.cols, self.col + 1)) if values[0] == 1 else
-                          (self.col, self.cols))
+            start, end = (
+                (0, self.cols) if values[0] == 2 else
+                (0, min(self.cols, self.col + 1)) if values[0] == 1 else
+                (self.col, self.cols)
+            )
             self.cells[self.row][start:end] = [" "] * (end - start)
         elif final == "s":
             self.saved = self.row, self.col
@@ -861,24 +511,23 @@ class CopilotScreen:
     def _osc(self, payload):
         """表示文字を変えない既知OSCと、Copilotの入力待ち状態を扱う。"""
         selector = payload.split(";", 1)[0]
-        if selector in ("0", "1", "2", "8"):
+        if selector in ("0", "1", "2", "8") or payload == "7501;?":
             return
-        # CLIの色照会は応答なしでもタイムアウトする。色や残量を捏造しない。
-        if re.fullmatch(r"(?:10|11);(?:\?|#[0-9a-fA-F]{6})"
-                        r"|4;(?:[0-9]|1[0-5]);\?|11[01];", payload):
+        if re.fullmatch(r"(?:10|11);(?:\?|#[0-9a-fA-F]{6})|4;(?:[0-9]|1[0-5]);\?|11[01];", payload):
             return
         status = re.fullmatch(
             r"7501;state=(idle|working|done|error):app=copilot"
-            r"|7501;state=blocked:app=copilot:kind=(permission|question)", payload)
+            r"|7501;state=blocked:app=copilot:kind=(permission|question)",
+            payload,
+        )
         if status:
             state = status[2] or status[1]
-            self.program_waiting = (None if state in ("idle", "done")
-                                    else "program_" + state)
+            self.program_waiting = None if state in ("idle", "done") else "program_" + state
             return
         self.supported = False
-        self.unsupported_controls.add("OSC_" + selector
-                                      if re.fullmatch(r"[0-9]{1,6}", selector)
-                                      else "OSC_non_numeric")
+        self.unsupported_controls.add(
+            "OSC_" + selector if re.fullmatch(r"[0-9]{1,6}", selector) else "OSC_non_numeric"
+        )
 
     def feed(self, data):
         """受信したバイト列を解読して画面へ反映する。"""
@@ -960,8 +609,7 @@ class CopilotScreen:
                 self.cells[self.row][self.col] = char
                 if width == 2:
                     self.cells[self.row][self.col + 1] = ""
-                self.col = min(self.cols if self.wrap else self.cols - 1,
-                               self.col + width)
+                self.col = min(self.cols if self.wrap else self.cols - 1, self.col + width)
             i += 1
         self.pending = text[i:]
 
@@ -969,130 +617,271 @@ class CopilotScreen:
         """現在の画面を行末の空白を除いた文字列で返す。"""
         return "\n".join("".join(row).rstrip() for row in self.cells).rstrip()
 
-    def waiting(self):
-        """認証・信頼確認など入力待ちの理由を返す。"""
-        text = " ".join(self.text().casefold().split())
-        blockers = (("remember screen reader mode", "screen_reader_confirmation"),
-                    ("confirm folder trust", "folder_trust"),
-                    ("sign up for copilot free", "free_signup"),
-                    ("setting up your account...", "free_activation"),
-                    ("sign in to github", "authentication"),
-                    ("authentication required", "authentication"))
-        return next((reason for value, reason in blockers if value in text),
-                    self.program_waiting)
-
     def decoded(self):
         """画面の文字や制御シーケンスをすべて解読できたか判定する。"""
         return not (self.pending or self.decoder.getstate()[0] or not self.supported)
 
-    def ready(self):
-        """プロンプトが表示され、入力待ちの確認画面がないか判定する。"""
-        if not self.decoded():
-            return False
-        return ("start of prompt indicator" in " ".join(self.text().casefold().split())
-                and self.waiting() is None)
+    def copilot_waiting(self):
+        """Copilot が利用者の操作待ちで止まっている理由を返す。"""
+        text = " ".join(self.text().casefold().split())
+        blockers = (
+            ("remember screen reader mode", "screen_reader_confirmation"),
+            ("confirm folder trust", "folder_trust"),
+            ("sign up for copilot free", "free_signup"),
+            ("setting up your account...", "free_activation"),
+            ("sign in to github", "authentication"),
+            ("authentication required", "authentication"),
+        )
+        return next((reason for phrase, reason in blockers if phrase in text), self.program_waiting)
+
+    def copilot_ready(self):
+        """Copilot の画面が入力を受け付けられる状態か判定する。"""
+        return (
+            self.decoded()
+            and "start of prompt indicator" in " ".join(self.text().casefold().split())
+            and self.copilot_waiting() is None
+        )
 
 
-def copilot_new_details(screen, before, startup_plans):
-    """送信前の再描画とPlan割合だけでは完了扱いにしない。"""
-    if not screen.decoded():
-        return UsageText("", startup_plans), False
-    def signature(line):
-        """数字と空白の違いを無視して行を比較する鍵を作る。"""
-        return re.sub(r"\d+(?:[.,]\d+)*", "#", " ".join(line.split()))
+# Codex RPC
 
-    old = Counter(signature(line) for line in before.splitlines())
-    lines = []
-    for line in reversed(screen.text().splitlines()):
-        key = signature(line)
-        if old[key]:
-            old[key] -= 1
-        else:
-            lines.append(line)
-    text = UsageText("\n".join(reversed(lines)), startup_plans)
-    parsed = parse_copilot_screen(text)
-    detailed = bool(parsed["credits"] or any(
-        w.get("reset_text") for w in parsed["windows"]))
-    return text, parsed["status"] == "ok" and detailed
-
-
-def copilot_status_fallback(text):
-    """画面の状態行「Plan: 使用量/総量 (N% used)」から、/usageの詳細に代える本文を作る。"""
-    matches = re.findall(
-        r"Plan:\s*([\d,]+)\s*/\s*([\d,]+)\s*\((\d+(?:\.\d+)?)%\s*used\)",
-        text)
-    if not matches:
-        return None
-    used_s, total_s, pct = matches[-1]
-    try:
-        used = int(used_s.replace(",", ""))
-        total = int(total_s.replace(",", ""))
-    except ValueError:
-        return None
-    # 表示の割合は端数を丸めるため、数量との差は1ポイントまで許す。
-    if (total <= 0 or used > total or float(pct) > 100
-            or abs(used / total * 100 - float(pct)) > 1):
-        return None
-    return UsageText(f"Plan {pct}% used\n{used_s} / {total_s} AIC", {})
-
-
-def exec_pty_child(argv, workdir, copilot):
-    """子PTYの画面サイズと作業ディレクトリを設定してCLIへ置き換える。"""
-    try:
-        # CLIの描画を止めないよう、子PTYへ画面サイズを設定する。
-        fcntl.ioctl(0, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", COPILOT_PTY_ROWS if copilot else PTY_ROWS,
-                                COPILOT_PTY_COLS if copilot else PTY_COLS, 0, 0))
-    except OSError:
-        if copilot:
-            os._exit(126)
-    try:
-        os.chdir(workdir)
-        if copilot and os.getcwd() != workdir:
-            os._exit(127)
-    except OSError:
-        os._exit(127)
-    # execvpが失敗しても呼び出し元へ戻らないよう、子を必ず終了する。
-    try:
-        os.execvp(argv[0], argv)
-    finally:
-        os._exit(127)
-
-
-def run_pty(argv, workdir, parser, claude=False, min_observe=0.0,
-            copilot=False):
-    """専用PTYで/usageを送り、画面テキストを返す。"""
-    # 起動画面の使用率を誤認しないよう、送信後の本文で完了を判定する。
-    if copilot:
-        if not os.path.isdir(workdir):
-            raise PtyAcquisitionError("copilot_repo_unavailable")
+def parse_codex_result(acct, result, exclude_limit_ids=()):
+    """許可された利用枠だけをmapまたは単一snapshotから抽出する。"""
+    if not isinstance(result, dict):
+        return False
+    limits = result.get("rateLimitsByLimitId")
+    if isinstance(limits, dict) and limits:
+        entries = list(limits.items())
     else:
-        os.makedirs(workdir, exist_ok=True)
-    pid, fd = pty.fork()
-    if pid == 0:  # child
-        exec_pty_child(argv, workdir, copilot)
-    cleanup_state = CleanupState(pid)
+        snapshot = result.get("rateLimits")
+        if not isinstance(snapshot, dict):
+            return False
+        entries = [(snapshot.get("limitId"), snapshot)]
+
+    excluded = [
+        re.sub(r"[^a-z0-9]", "", str(item).lower())
+        for item in (exclude_limit_ids or ())
+        if item
+    ]
+    plan = None
+    windows = []
+    for limit_id, entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        identifiers = (limit_id, entry.get("limitId"))
+        if excluded and any(
+            ex in re.sub(r"[^a-z0-9]", "", str(val).lower())
+            for val in identifiers if val is not None
+            for ex in excluded
+        ):
+            continue
+        if plan is None and isinstance(entry.get("planType"), str):
+            plan = entry["planType"]
+        identity = entry.get("limitName") or entry.get("limitId") or limit_id
+        for slot in ("primary", "secondary"):
+            w = entry.get(slot)
+            if not isinstance(w, dict) or w.get("usedPercent") is None:
+                continue
+            used = w["usedPercent"]
+            if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used):
+                return False
+            window = {
+                "name": f"{identity}/{slot}" if identity else slot,
+                "remaining_percent": min(100, max(0, 100 - used)),
+            }
+            duration = w.get("windowDurationMins")
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+                window["duration_mins"] = duration
+            reset = w.get("resetsAt")
+            if reset is not None:
+                if isinstance(reset, bool) or not isinstance(reset, (int, float)):
+                    return False
+                try:
+                    window["resets_at"] = datetime.fromtimestamp(reset).astimezone().isoformat(timespec="seconds")
+                except (OverflowError, OSError, ValueError):
+                    return False
+            windows.append(window)
+    if not windows:
+        return False
+    acct["plan"] = plan
+    acct["windows"] = windows
+    return True
+
+
+def fetch_codex(account_id, label, cli="codex", codex_home=None,
+                use_login_shell=False, exclude_limit_ids=()):
+    """Codex CLI の app-server へ読み取り専用 RPC を送り残量を取得する。"""
+    acct = blank_account(account_id, label, provider="codex")
+    if not isinstance(cli, str) or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", cli):
+        acct["error"] = "cli_missing"
+        return acct
+    # 親環境からの予期しない CODEX_HOME 継承を避け、設定された場合だけ明示指定する。
+    env = {k: v for k, v in os.environ.items() if k != "CODEX_HOME"}
+    if codex_home:
+        env["CODEX_HOME"] = os.path.expanduser(str(codex_home))
+    cmd = (
+        ["zsh", "-ic", f"{cli} app-server --listen stdio://"]
+        if use_login_shell
+        else [resolve_cli(cli), "app-server", "--listen", "stdio://"]
+    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    except FileNotFoundError:
+        acct["error"] = "cli_missing"
+        return acct
+    except OSError:
+        acct["error"] = "io_error"
+        return acct
+
+    pending = b""
+
+    def send(obj):
+        """読み取り専用RPCのJSONを送る。"""
+        proc.stdin.write((json.dumps(obj) + "\n").encode())
+        proc.stdin.flush()
+
+    def read_until(want_id, deadline):
+        """部分行を保持し、期限内だけ指定IDのRPC応答を待つ。"""
+        nonlocal pending
+        while True:
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == want_id:
+                    return msg
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                raise TimeoutError
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise EOFError
+            pending += chunk
+            if len(pending) > 1048576:
+                raise ValueError("rpc_response_too_large")
+
+    try:
+        deadline = time.monotonic() + TIMEOUT
+        send({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "usage-check", "version": "1.0"},
+                "capabilities": {"experimentalApi": False},
+            },
+        })
+        initialized = read_until(1, deadline)
+        if "error" in initialized or not isinstance(initialized.get("result"), dict):
+            acct["error"] = "rpc_error"
+        else:
+            send({"method": "initialized", "params": {}})
+            send({
+                "id": 2,
+                "method": "account/rateLimits/read",
+                "params": {"supportsLunaReserve": False, "excludeResetCreditDetails": True},
+            })
+            resp = read_until(2, deadline)
+            if "error" in resp:
+                acct["error"] = "rpc_error"
+            elif not parse_codex_result(acct, resp.get("result"), exclude_limit_ids=exclude_limit_ids):
+                acct["error"] = "parse_failed"
+            else:
+                acct["status"] = "ok"
+                acct["fetched_at"] = now_local().isoformat(timespec="seconds")
+    except TimeoutError:
+        acct["error"] = "timeout"
+    except (EOFError, BrokenPipeError, OSError):
+        acct["error"] = "io_error"
+    except (ValueError, TypeError):
+        acct["error"] = "parse_failed"
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        stop_process(proc, grace=0.3)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if acct["status"] != "ok":
+        acct.update(plan=None, windows=[], credits=[], fetched_at=None)
+    return acct
+
+
+# Claude Code PTY
+
+def parse_claude_screen(text, account_id="claude-code", label="Claude Code", fallback_plan=None):
+    """Claude の必須2枠と表示されたモデル別週次枠を仮想画面から抽出する。"""
+    acct = blank_account(account_id, label, provider="claude")
+    acct["error"] = "parse_failed"
+    acct["plan"] = screen_plan(text, "claude") or fallback_plan
+    if re.search(r"\bRefreshing\b", text):
+        return acct
+    markers = list(re.finditer(
+        r"(?P<heading>Current (?:session|week(?: \([^\n)]*\))?))"
+        r"|(?P<stop>^[ \t]*(?:Usage credits\b|What's contributing to your usage\?))",
+        text,
+        re.MULTILINE,
+    ))
+    latest = {}
+    for i, marker in enumerate(markers):
+        if marker.lastgroup != "heading":
+            continue
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        part = text[marker.end():end]
+        owner = marker.group("heading")
+        if owner in latest:
+            return acct
+        values = list(re.finditer(r"(\d{1,3})\s*%\s*used", part))
+        if len(values) != 1:
+            return acct
+        value = values[0]
+        window = {"name": owner, "remaining_percent": max(0, 100 - int(value.group(1)))}
+        reset = screen_reset(part[value.end():])
+        if reset:
+            window["reset_text"] = reset
+        latest[owner] = window
+    if any(name not in latest for name in ("Current session", "Current week (all models)")):
+        return acct
+    acct["windows"] = list(latest.values())
+    acct["status"] = "ok"
+    acct["fetched_at"] = now_local().isoformat(timespec="seconds")
+    acct["error"] = None
+    return acct
+
+
+def run_claude_pty(argv, account_id, label):
+    """Claude Code を PTY で起動し、/usage の画面から利用枠を読み取る。"""
+    proc, fd = start_pty_process(argv, WORKDIR, PTY_ROWS, PTY_COLS)
     output = b""
+    answered = {}
     sent = False
     sent_at = None
-    sent_offset = None
-    parse_status = "not_observed"
-    answered = {}
+    sent_offset = 0
     trust_blocked = False
+    screen = TerminalScreen(rows=PTY_ROWS, cols=PTY_COLS)
+    response = None
+    parsed = None
+    exit_reason = "overall_timeout"
     clock = time.monotonic
     start = clock()
     last_change = start
-    screen = CopilotScreen() if copilot else None
-    response = None
-    before = ""
-    startup_plans = {}
-    confirmed_text = None
-    last_details_text = None
-    exit_reason = "overall_timeout"
-    elapsed_bucket = None
     try:
         while clock() - start < TIMEOUT:
-            r, _, _ = select.select([fd], [], [], 0.5)
+            r, _, _ = select.select([fd], [], [], 0.25)
             if r:
                 try:
                     chunk = os.read(fd, 65536)
@@ -1104,63 +893,22 @@ def run_pty(argv, workdir, parser, claude=False, min_observe=0.0,
                     break
                 output += chunk
                 last_change = clock()
-                if copilot:
-                    screen.feed(chunk)
-                    if response is not None:
-                        response.feed(chunk)
-                if claude and b"I trust this folder" in output:
+                screen.feed(chunk)
+                if response is not None:
+                    response.feed(chunk)
+                if b"I trust this folder" in output:
                     trust_blocked = True
-                    raise PtyAcquisitionError("claude_trust_confirmation_required")
+                    raise PtyError("claude_trust_confirmation_required")
                 answer_queries(fd, output, answered)
             now = clock()
-            if copilot:
-                if not sent and screen.ready() and now - last_change >= 1.0:
-                    dims = struct.unpack("HHHH", fcntl.ioctl(
-                        fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0)))
-                    if dims[:2] != (COPILOT_PTY_ROWS, COPILOT_PTY_COLS):
-                        exit_reason = "tty_size_mismatch"
-                        break
-                    # 書き込めなかった回の記録に空の応答画面が混ざらないよう、応答画面を用意する前に送る。
-                    try:
-                        os.write(fd, b"/usage\r")
-                    except OSError:
-                        exit_reason = "pty_write_error"
-                        break
-                    before = screen.text()
-                    startup_plans = {"copilot": screen_plan(before, "copilot")}
-                    response = CopilotScreen()
-                    response.row, response.col = screen.row, screen.col
-                    response.saved, response.wrap = screen.saved, screen.wrap
-                    response.scroll_top = screen.scroll_top
-                    response.scroll_bottom = screen.scroll_bottom
-                    sent = True
-                    sent_at = now
-                    log("copilot: stage=usage_sent ready=screen_reader_prompt")
-                if sent:
-                    elapsed = now - sent_at
-                    elapsed_bucket = ("lt5" if elapsed < 5 else
-                                      "5to15" if elapsed < 15 else
-                                      "15to45" if elapsed < 45 else "gte45")
-                    text, detailed = copilot_new_details(response, before, startup_plans)
-                    last_details_text = text
-                    parse_status = "ok" if detailed else "failed"
-                    detailed = detailed and screen.ready()
-                    confirmed_text = text if detailed else None
-                    if (detailed and now - sent_at >= min_observe
-                            and now - last_change >= 3.0):
-                        exit_reason = "success"
-                        break
-                    if now - sent_at >= 45:
-                        exit_reason = "usage_timeout"
-                        break
-                continue
             if not sent:
-                if now - last_change < 1.0:
+                if now - last_change < 0.4:
                     continue
                 startup = ANSI_RE.sub("", output.decode("utf-8", errors="replace"))
-                # 読み上げモードの起動通知と空の入力欄を確認してから送信する。
-                if ("[Screen Reader Mode: on " not in startup
-                        or not re.search(r"^[ \t]*\$[ \t]*$", startup, re.MULTILINE)):
+                if (
+                    "[Screen Reader Mode: on " not in startup
+                    or not re.search(r"^[ \t]*\$[ \t]*$", startup, re.MULTILINE)
+                ):
                     continue
                 sent_offset = len(output)
                 try:
@@ -1168,15 +916,21 @@ def run_pty(argv, workdir, parser, claude=False, min_observe=0.0,
                 except OSError:
                     exit_reason = "pty_write_error"
                     break
+                response = TerminalScreen(rows=PTY_ROWS, cols=PTY_COLS)
+                response.clone_cursor_from(screen)
                 sent = True
                 sent_at = now
-            tail = output[sent_offset:]
-            stripped = ANSI_RE.sub(
-                "", tail.decode("utf-8", errors="replace"))
-            parse_status = parser(stripped)["status"]
-            if (parse_status == "ok"
-                    and now - sent_at >= min_observe
-                    and now - last_change >= 3.0):
+                continue
+            if response.decoded():
+                parsed = parse_claude_screen(response.text(), account_id, label)
+            else:
+                parsed = None
+            # モデル別枠の見出しは必須枠より遅れて描かれるため、送信後10秒は観察を続ける。
+            if (
+                parsed and parsed["status"] == "ok"
+                and now - sent_at >= 10.0
+                and now - last_change >= 1.0
+            ):
                 exit_reason = "success"
                 break
             if now - sent_at >= 45:
@@ -1184,130 +938,138 @@ def run_pty(argv, workdir, parser, claude=False, min_observe=0.0,
                 break
     finally:
         try:
-            try:
-                os.set_blocking(fd, False)
-            except OSError as exc:
-                raise CleanupError(
-                    "cleanup_unconfirmed", stage="prepare_drain",
-                    syscall="set_blocking", signal=None, errno=exc.errno,
-                    child_reaped=cleanup_state.reaped) from exc
-            cleanup_state.pty_fd = fd
-            # 信頼確認へ応答しないよう、表示中は/exitも送らない。
-            if not trust_blocked and sent and (not copilot or screen.ready()):
+            if not trust_blocked and sent:
                 try:
                     os.write(fd, b"/exit\r")
                 except OSError:
                     pass
-            time.sleep(0.5)
-            stop_owned_group(cleanup_state)
-        except CleanupError as exc:
-            exc.diagnostics.update(usage_sent=sent,
-                                   usage_parse_status=parse_status)
-            if exc.confirmation_diagnostics is not None:
-                exc.confirmation_diagnostics.update(
-                    usage_sent=sent, usage_parse_status=parse_status)
-            raise
+            stop_process(proc, pty_fd=fd, grace=0.2)
         finally:
             os.close(fd)
-    if copilot and sent and confirmed_text is None:
-        # 送信後に更新された状態行を優先するよう、解読できている終了時の画面を送信前の画面より先に使う。
-        latest = screen.text() if screen.decoded() else ""
-        fallback = (copilot_status_fallback(latest)
-                    or copilot_status_fallback(before))
-        if fallback is not None:
-            confirmed_text = fallback
-            parse_status = "fallback"
-    if copilot:
-        log("copilot: acquisition_diag=" + json.dumps({
-            "exit_reason": exit_reason,
-            "last_observed_elapsed_bucket": elapsed_bucket,
-            "prompt_seen": "start of prompt indicator" in " ".join(
-                screen.text().casefold().split()),
-            "prompt_ready": screen.ready(),
-            "blocked": screen.waiting() is not None,
-            "screen_supported": screen.supported,
-            "pending_control": bool(screen.pending or screen.decoder.getstate()[0]),
-            "unsupported_control_seen": bool(screen.unsupported_controls),
-            "response_supported": (
-                None if response is None else response.supported),
-            "response_pending": (
-                None if response is None else
-                bool(response.pending or response.decoder.getstate()[0])),
-            "usage_sent": sent,
-            "usage_parse_status": parse_status,
-            "details_seen": confirmed_text is not None,
-        }, sort_keys=True))
-        try:
-            parsed_diag = (parse_copilot_screen(UsageText(
-                response.text(), startup_plans)) if response is not None else {})
-            with open(os.path.join(DATA_DIR, "copilot-raw.txt"), "w",
-                      encoding="utf-8") as fh:
-                fh.write(f"exit_reason={exit_reason} parse_status={parse_status} "
-                         f"sent={sent} detailed={confirmed_text is not None}\n")
-                fh.write("unsupported_main="
-                         + json.dumps(sorted(screen.unsupported_controls)) + "\n")
-                if response is not None:
-                    fh.write("unsupported_response="
-                             + json.dumps(sorted(response.unsupported_controls)) + "\n")
-                if not sent:
-                    fh.write("waiting=" + json.dumps(screen.waiting()) + "\n")
-                fh.write("=== before screen ===\n" + before + "\n")
-                if not sent:
-                    blocked_text = screen.text() if screen.decoded() else ""
-                    fh.write("=== blocked screen ===\n" + blocked_text + "\n")
-                fh.write("=== response screen ===\n"
-                         + (response.text() if response is not None else "(none)") + "\n")
-                fh.write("=== new details text ===\n"
-                         + (last_details_text if last_details_text is not None
-                            else "(none)") + "\n")
-                fh.write("=== parsed response ===\n" + json.dumps(
-                    {key: parsed_diag.get(key) for key in
-                     ("status", "plan", "windows", "credits", "error")},
-                    ensure_ascii=False) + "\n")
-        except Exception:
-            pass
-        if not sent:
-            raise PtyAcquisitionError("copilot_not_ready")
-        if confirmed_text is None:
-            raise PtyAcquisitionError("copilot_usage_unconfirmed")
-        return confirmed_text
-    if parse_status != "ok" or exit_reason == "overall_timeout":
-        log(f"claude-code: exit_reason={exit_reason} usage_sent={sent}"
-            f" text_len={len(output) - (sent_offset or 0)}")
-        raise PtyAcquisitionError(
-            "claude_usage_unconfirmed" if sent else "claude_not_ready")
+    if not (parsed and parsed["status"] == "ok") or exit_reason == "overall_timeout":
+        extra = (
+            f" decoded={response.decoded()} unsupported={sorted(response.unsupported_controls)}"
+            if response is not None else ""
+        )
+        log(f"{account_id}: exit_reason={exit_reason} usage_sent={sent}"
+            f" text_len={len(output) - sent_offset}{extra}")
+        raise PtyError("claude_usage_unconfirmed" if sent else "claude_not_ready")
     startup = ANSI_RE.sub("", output[:sent_offset].decode("utf-8", errors="replace"))
-    startup_plans = {aid: screen_plan(startup, aid)
-                     for aid in ("claude-code", "copilot")}
-    text = output[sent_offset:].decode("utf-8", errors="replace")
-    return UsageText(ANSI_RE.sub("", text), startup_plans)
+    return parse_claude_screen(
+        response.text(),
+        account_id,
+        label,
+        fallback_plan=screen_plan(startup, "claude"),
+    )
 
 
-def parse_copilot_screen(text, account_id="copilot", label="GitHub Copilot"):
-    """Planと明示されたcreditsをセクション単位で取り、Contextを除外する。"""
-    acct = blank(account_id, label, provider="copilot")
-    acct["plan"], plan_state = screen_plan(text, "copilot")
+def fetch_claude(account_id="claude-code", label="Claude Code", cli="claude"):
+    """Claude Code の利用枠を --safe-mode で取得する。"""
+    argv = [resolve_cli(cli), "--ax-screen-reader", "--safe-mode"]
+    try:
+        try:
+            return run_claude_pty(argv, account_id, label)
+        except PtyError as exc:
+            if str(exc) not in ("claude_not_ready", "claude_usage_unconfirmed"):
+                raise
+            log(f"{account_id}: retrying once")
+            return run_claude_pty(argv, account_id, label)
+    except (PtyError, OSError) as exc:
+        acct = blank_account(account_id, label, provider="claude")
+        acct["error"] = str(exc) if isinstance(exc, PtyError) else "io_error"
+        log(f"{account_id}: error={acct['error']}")
+        return acct
+
+
+# GitHub Copilot PTY
+
+def strip_jsonc(source):
+    """文字列リテラルを保ったまま JSONC のコメントと末尾カンマを除去する。"""
+    json_str = r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+    no_comments = re.sub(
+        json_str + r"|//[^\r\n]*|/\*[\s\S]*?\*/",
+        lambda m: m[0] if m[0].startswith('"') else " ",
+        source,
+    )
+    return re.sub(
+        json_str + r"|,(?=\s*[}\]])",
+        lambda m: m[0] if m[0].startswith('"') else "",
+        no_comments,
+    )
+
+
+def copilot_usage_workdir(configured_workdir=None):
+    """Copilot CLI の trustedFolders に含まれる既存ディレクトリを返す。"""
+    target = configured_workdir or COPILOT_WORKDIR
+    if target is not None:
+        target = os.path.realpath(os.path.expanduser(str(target)))
+        if not os.path.isdir(target):
+            raise PtyError("copilot_repo_unavailable")
+    config_home = os.path.expanduser(os.environ.get("COPILOT_HOME") or "~/.copilot")
+    if not os.path.isabs(config_home):
+        raise PtyError("copilot_repo_trust_unconfirmed")
+    try:
+        with open(os.path.join(config_home, "config.json"), encoding="utf-8") as fh:
+            data = json.loads(strip_jsonc(fh.read(65536)))
+        folders = data.get("trustedFolders") if isinstance(data, dict) else None
+        if not isinstance(folders, list) or not all(isinstance(p, str) for p in folders):
+            raise ValueError
+    except (OSError, ValueError, TypeError):
+        raise PtyError("copilot_repo_trust_unconfirmed") from None
+
+    if target is not None:
+        trusted = any(
+            os.path.isabs(p)
+            and os.path.commonpath([os.path.realpath(p), target]) == os.path.realpath(p)
+            for p in folders
+        )
+        if not trusted:
+            raise PtyError("copilot_repo_trust_unconfirmed")
+        return target
+    for p in folders:
+        if os.path.isabs(p):
+            resolved = os.path.realpath(p)
+            if os.path.isdir(resolved):
+                return resolved
+    raise PtyError("copilot_repo_unavailable")
+
+
+def parse_copilot_screen(text, account_id="copilot", label="GitHub Copilot", fallback_plan=None):
+    """Plan と明示された AI Credits をセクション単位で抽出し、Context を除外する。"""
+    acct = blank_account(account_id, label, provider="copilot")
+    acct["plan"] = screen_plan(text, "copilot") or fallback_plan
     body = "\n".join(line.strip(" \t│┃") for line in str(text).splitlines())
     windows = []
     plan_matches = list(re.finditer(
-        r"^Plan[^\n%]{0,60}?(?<![\d.,])(\d{1,3}(?:\.\d+)?)\s*%\s*used\b", body, re.I | re.M))
+        r"^Plan[^\n%]{0,60}?(?<![\d.,])(\d{1,3}(?:\.\d+)?)\s*%\s*used\b", body, re.I | re.M
+    ))
     headings = [(m.start(), "Plan") for m in plan_matches]
     for m in re.finditer(
-            r"^(?:Plan(?:\s*\(AI\s+Credits\))?|AI\s+Credits|AIC)\s*:?\s*$"
-            r"|^(?:AI\s+Credits|AIC)[ \t]*(?:used[ \t]*)?[:：][^\n]*"
-            r"|^(?:AI\s+Credits|AIC)(?=[ \t]*(?:used[ \t]*)?\d)"
-            r"|^(?:Context|Session|Model)\b[^\n]*", body, re.I | re.M):
-        name = "Plan" if m.group(0).lower().startswith("plan") else "AI Credits" if re.match(r"AI\s+Credits|AIC", m.group(0), re.I) else "other"
+        r"^(?:Plan(?:\s*\(AI\s+Credits\))?|AI\s+Credits|AIC)\s*:?\s*$"
+        r"|^(?:AI\s+Credits|AIC)[ \t]*(?:used[ \t]*)?[:：][^\n]*"
+        r"|^(?:AI\s+Credits|AIC)(?=[ \t]*(?:used[ \t]*)?\d)"
+        r"|^(?:Context|Session|Model)\b[^\n]*",
+        body,
+        re.I | re.M,
+    ):
+        raw = m.group(0)
+        name = (
+            "Plan" if raw.lower().startswith("plan")
+            else "AI Credits" if re.match(r"AI\s+Credits|AIC", raw, re.I)
+            else "other"
+        )
         headings.append((m.start(), name))
     headings = sorted(set(headings))
-    linked_plan_sections = {p for p, name in headings if name == "Plan"
-                            and re.match(r"Plan\s*\(AI\s+Credits\)", body[p:], re.I)}
+    linked_plan = {
+        p for p, name in headings
+        if name == "Plan" and re.match(r"Plan\s*\(AI\s+Credits\)", body[p:], re.I)
+    }
 
-    def section(position):
+    def section(pos):
         """明示見出しの範囲だけを同じ枠の入力として扱う。"""
-        preceding = [(p, n) for p, n in headings if p <= position]
+        preceding = [(p, n) for p, n in headings if p <= pos]
         start, owner = preceding[-1] if preceding else (0, "AI Credits")
-        end = next((p for p, _ in headings if p > position), len(body))
+        end = next((p for p, _ in headings if p > pos), len(body))
         return owner, start, end
 
     if plan_matches:
@@ -1320,305 +1082,213 @@ def parse_copilot_screen(text, account_id="copilot", label="GitHub Copilot"):
             if reset:
                 window["reset_text"] = reset
             windows.append(window)
-    number = r"[\d,]+(?:\.\d+)?"
-    label = r"AI\s+Credits|AIC"
-    patterns = [
-        r"(?P<used>" + number + r")\s*(?:/|of)\s*(?P<total>" + number + r")\s*(?:used\s*)?(?P<unit>" + label + r")\b",
-        r"(?P<unit>" + label + r")\s*(?:used)?\s*[:：]?\s*(?P<used>" + number + r")\s*(?:/|of)\s*(?P<total>" + number + r")",
-    ]
+
+    num = r"[\d,]+(?:\.\d+)?"
+    unit_re = r"AI\s+Credits|AIC"
+    patterns = (
+        rf"(?P<used>{num})\s*(?:/|of)\s*(?P<total>{num})\s*(?:used\s*)?(?P<unit>{unit_re})\b",
+        rf"(?P<unit>{unit_re})\s*(?:used)?\s*[:：]?\s*(?P<used>{num})\s*(?:/|of)\s*(?P<total>{num})",
+    )
     matches = sorted(
-        (m for pattern in patterns for m in re.finditer(pattern, body, re.I)),
+        (m for pat in patterns for m in re.finditer(pat, body, re.I)),
         key=lambda m: (m.start(), m.end()),
     )
-    credit_state = "unsupported_format" if re.search(label, body, re.I) else "not_observed"
     if matches:
         match = matches[-1]
         owner, start, end = section(match.start())
         previous = [(p, name) for p, name in headings if p < start]
-        if (owner == "AI Credits" and previous
-                and previous[-1][0] in linked_plan_sections):
+        if owner == "AI Credits" and previous and previous[-1][0] in linked_plan:
             owner = "Plan"
         if owner != "other":
-            item = credit_amounts("AI Credits", match.group("used"), match.group("total"),
-                                  " ".join(match.group("unit").split()))
+            item = credit_amounts(
+                "AI Credits",
+                match.group("used"),
+                match.group("total"),
+                " ".join(match.group("unit").split()),
+            )
             if item is not None:
                 reset = screen_reset(body[start:end])
                 if reset:
                     item["reset_text"] = reset
                 item["applies_to"] = owner
                 acct["credits"] = [item]
-                credit_state = "observed"
                 if owner == "Plan" and windows:
                     if reset and not windows[0].get("reset_text"):
                         windows[0]["reset_text"] = reset
                 elif item["remaining_percent"] is not None:
-                    window = {"name": item["applies_to"],
-                              "remaining_percent": item["remaining_percent"]}
+                    win = {"name": owner, "remaining_percent": item["remaining_percent"]}
                     if reset:
-                        window["reset_text"] = reset
-                    windows.append(window)
+                        win["reset_text"] = reset
+                    windows.append(win)
     if not windows and not acct["credits"]:
         acct["error"] = "parse_failed"
-        metadata_status(acct, plan_state, credit_state, "not_observed")
         return acct
     acct["windows"] = windows
     acct["status"] = "ok"
-    represented = {w["name"] for w in windows}
-    reset_resources = windows + [c for c in acct["credits"]
-                                 if c["applies_to"] not in represented]
-    metadata_status(acct, plan_state, credit_state, reset_status(reset_resources))
+    acct["fetched_at"] = now_local().isoformat(timespec="seconds")
     return acct
 
 
-def parse_claude_screen(text, account_id="claude-code", label="Claude Code"):
-    """Claudeの必須2枠と表示されたモデル別週次枠を最新の描画から抽出する。"""
-    acct = blank(account_id, label, provider="claude")
-    acct["error"] = "parse_failed"
-    acct["plan"], plan_state = screen_plan(text, "claude-code")
-    metadata_status(acct, plan_state, "not_observed", "not_observed")
-    required = ("Current session", "Current week (all models)")
-    # 差分描画は見出しを省くため、更新開始と別セクションも境界にする。
-    markers = list(re.finditer(
-        r"(?P<heading>Current (?:session|week(?: \([^\n)]*\))?))"
-        r"|(?P<section>^[ \t]*Usage credits\b)|(?P<refresh>Refreshing)",
-        text, re.MULTILINE))
-    headings = [m for m in markers if m.lastgroup == "heading"]
-    order = list(dict.fromkeys(m.group("heading") for m in headings))
-    latest = {}
-    redraw_position = None
-    for i, marker in enumerate(markers):
-        following = markers[i + 1] if i + 1 < len(markers) else None
-        end = following.start() if following else len(text)
-        part = text[marker.end():end]
-        owner = marker.group("heading")
-        if marker.lastgroup == "section":
-            continue
-        values = list(re.finditer(r"(\d{1,3})\s*%\s*used", part))
-        if len(values) > 1:
-            return acct
-        if marker.lastgroup == "refresh":
-            redraw_position = -1
-            resets = list(re.finditer(r"Resets [^\n]+", part))
-            if (following and following.lastgroup == "refresh") or len(resets) > 1:
-                return acct
-            if not values and not resets:
-                continue
-            nxt = following.group("heading") if following else None
-            idx = order.index(nxt) if nxt in latest else 0
-            if idx == 0:
-                return acct
-            owner = order[idx - 1]
+def copilot_new_details(response, before, account_id, label, startup_plan):
+    """送信前の画面と同じ行を除き、/usage の詳細が揃ったか判定する。"""
+    if not response.decoded():
+        return None
+    def signature(line):
+        """数字と空白の違いを無視して行を比較する鍵を作る。"""
+        return re.sub(r"\d+(?:[.,]\d+)*", "#", " ".join(line.split()))
+
+    old = Counter(signature(line) for line in before.splitlines())
+    lines = []
+    for line in reversed(response.text().splitlines()):
+        key = signature(line)
+        if old[key]:
+            old[key] -= 1
         else:
-            if redraw_position is not None:
-                position = order.index(owner)
-                if position <= redraw_position:
-                    return acct
-                redraw_position = position
-            latest[owner] = None
-        if values:
-            value = values[0]
-            latest[owner] = {
-                "name": owner,
-                "remaining_percent": max(0, 100 - int(value.group(1)))}
-            reset_part = part[value.end():]
-        elif latest.get(owner) is not None:
-            reset_part = part
-        else:
-            continue
-        reset = screen_reset(reset_part)
-        if reset:
-            latest[owner]["reset_text"] = reset
-    if (any(name not in latest for name in required)
-            or any(w is None for w in latest.values())):
-        return acct
-    # 最新のUsage credits本文を描画完了の目印にする。
-    credits = [m for m in markers if m.lastgroup == "section"]
-    if not credits or credits[-1].start() < headings[-1].start():
-        return acct
-    tail = text[credits[-1].end():]
-    spent = re.search(
-        r"\$\s*(\d[\d,]*(?:\.\d+)?)\s*/\s*\$\s*(\d[\d,]*(?:\.\d+)?)\s+spent",
-        tail)
-    reset = screen_reset(tail[spent.end():]) if spent else None
-    if not spent or not reset:
-        metadata_status(acct, plan_state, "unsupported_format", reset_status(list(latest.values())))
-        return acct
-    item = credit_amounts("Usage credits", spent.group(1), spent.group(2), "$")
-    if item is not None:
-        item["reset_text"] = reset
-        acct["credits"] = [item]
-    acct["windows"] = list(latest.values())
-    acct["status"] = "ok"
-    acct["error"] = None
-    metadata_status(acct, plan_state, "observed" if item else "unsupported_format",
-                    reset_status(acct["windows"]))
-    return acct
+            lines.append(line)
+    parsed = parse_copilot_screen(
+        "\n".join(reversed(lines)), account_id, label, fallback_plan=startup_plan
+    )
+    detailed = bool(parsed["credits"] or any(w.get("reset_text") for w in parsed["windows"]))
+    return parsed if parsed["status"] == "ok" and detailed else None
 
 
-def copilot_usage_workdir(configured_workdir=None):
-    """Copilot CLI の trustedFolders に含まれる既存ディレクトリだけを返す。"""
-    target = configured_workdir or COPILOT_WORKDIR
-    if target is not None:
-        target = os.path.realpath(os.path.expanduser(str(target)))
-        if not os.path.isdir(target):
-            raise PtyAcquisitionError("copilot_repo_unavailable")
-    config_home = os.path.expanduser(os.environ.get("COPILOT_HOME") or "~/.copilot")
-    if not os.path.isabs(config_home):
-        raise PtyAcquisitionError("copilot_repo_trust_unconfirmed")
+def copilot_status_fallback(text, account_id, label):
+    """/usage が取れない場合のみ、状態行「Plan: 使用量/総量 (N% used)」から補う。"""
+    matches = re.findall(r"Plan:\s*([\d,]+)\s*/\s*([\d,]+)\s*\((\d+(?:\.\d+)?)%\s*used\)", text)
+    if not matches:
+        return None
+    used_s, total_s, pct = matches[-1]
     try:
-        with open(os.path.join(config_home, "config.json"), encoding="utf-8") as handle:
-            source = handle.read(65537)
-        if len(source) > 65536:
-            raise ValueError
-        # JSONCの文字列を保ちコメントだけを除去。値はtrustedFoldersだけを復号する。
-        json_string = r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
-        source = re.sub(json_string + r'|//[^\r\n]*|/\*[\s\S]*?\*/',
-                        lambda m: m[0] if m[0].startswith('"') else " ", source)
-        # 他の文字列値を復号せず、値を消したJSONで全体の構文だけ検証する。
-        def invalid_constant(value):
-            """NaN・Infinityを設定値として拒否する。"""
-            raise ValueError
-        json.loads(re.sub(json_string, '""', source), parse_int=lambda _: None,
-                   parse_float=lambda _: None, parse_constant=invalid_constant)
-        tokens = list(re.finditer(json_string + r'|\S', source))
-        stack, positions, want_key = [], [], False
-        for index, token in enumerate(tokens):
-            value = token[0]
-            if value in ("{", "["):
-                stack.append(value)
-                if len(stack) == 1:
-                    if value != "{":
-                        raise ValueError
-                    want_key = True
-            elif value in ("}", "]"):
-                if not stack or stack.pop() != ("{" if value == "}" else "["):
-                    raise ValueError
-            elif len(stack) == 1:
-                if value == ",":
-                    want_key = True
-                elif want_key:
-                    if not value.startswith('"') or index + 1 >= len(tokens) or tokens[index + 1][0] != ":":
-                        raise ValueError
-                    if json.loads(value) == "trustedFolders":
-                        positions.append(tokens[index + 1].end())
-                    want_key = False
-        if stack or len(positions) != 1:
-            raise ValueError
-        folders, _ = json.JSONDecoder().raw_decode(source[positions[0]:].lstrip())
-        if not isinstance(folders, list) or not all(isinstance(p, str) for p in folders):
-            raise ValueError
-        if target is not None:
-            trusted = any(
-                os.path.isabs(p)
-                and os.path.commonpath([os.path.realpath(p), target]) == os.path.realpath(p)
-                for p in folders
-            )
-            if not trusted:
-                raise PtyAcquisitionError("copilot_repo_trust_unconfirmed")
-            return target
-        for p in folders:
-            if not os.path.isabs(p):
+        used, total = int(used_s.replace(",", "")), int(total_s.replace(",", ""))
+    except ValueError:
+        return None
+    # 表示の割合は端数を丸めるため、数量との差は1ポイントまで許す。
+    if total <= 0 or used > total or float(pct) > 100 or abs(used / total * 100 - float(pct)) > 1:
+        return None
+    return parse_copilot_screen(f"Plan {pct}% used\n{used_s} / {total_s} AIC", account_id, label)
+
+
+def run_copilot_pty(argv, workdir, account_id, label):
+    """Copilot CLI を PTY で起動し、/usage の応答から利用枠を読み取る。"""
+    env = dict(os.environ)
+    env.update({
+        "COPILOT_AUTO_UPDATE": "false",
+        "COPILOT_DISABLE_LOGIN_SHELL_ENV": "true",
+        "COPILOT_PLUGIN_DIR_ONLY": "true",
+        "COPILOT_TELEMETRY_DISABLED": "true",
+        "USE_TGREP": "false",
+    })
+    proc, fd = start_pty_process(argv, workdir, COPILOT_PTY_ROWS, COPILOT_PTY_COLS, env=env)
+    output = b""
+    answered = {}
+    sent = False
+    sent_at = None
+    before = ""
+    startup_plan = None
+    screen = TerminalScreen(rows=COPILOT_PTY_ROWS, cols=COPILOT_PTY_COLS)
+    response = None
+    confirmed = None
+    exit_reason = "overall_timeout"
+    clock = time.monotonic
+    start = clock()
+    last_change = start
+    try:
+        while clock() - start < TIMEOUT:
+            r, _, _ = select.select([fd], [], [], 0.25)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    exit_reason = "pty_read_error"
+                    break
+                if not chunk:
+                    exit_reason = "pty_eof"
+                    break
+                output += chunk
+                last_change = clock()
+                screen.feed(chunk)
+                if response is not None:
+                    response.feed(chunk)
+                answer_queries(fd, output, answered)
+            now = clock()
+            if not sent:
+                if screen.copilot_ready() and now - last_change >= 0.4:
+                    try:
+                        os.write(fd, b"/usage\r")
+                    except OSError:
+                        exit_reason = "pty_write_error"
+                        break
+                    before = screen.text()
+                    startup_plan = screen_plan(before, "copilot")
+                    response = TerminalScreen(rows=COPILOT_PTY_ROWS, cols=COPILOT_PTY_COLS)
+                    response.clone_cursor_from(screen)
+                    sent = True
+                    sent_at = now
                 continue
-            resolved = os.path.realpath(p)
-            if os.path.isdir(resolved):
-                return resolved
-    except PtyAcquisitionError:
-        raise
-    except (OSError, ValueError, TypeError, RecursionError):
-        raise PtyAcquisitionError("copilot_repo_trust_unconfirmed") from None
-    raise PtyAcquisitionError("copilot_repo_unavailable")
-
-
-def fetch_via_pty(account_id, label, argv, parser, claude=False,
-                  min_observe=0.0, copilot=False, copilot_workdir=None,
-                  provider=None):
-    """専用PTYの画面を解析し、利用枠の取得結果を返す。"""
-    try:
-        workdir = (copilot_usage_workdir(copilot_workdir) if copilot else WORKDIR)
+            parsed = copilot_new_details(response, before, account_id, label, startup_plan)
+            confirmed = parsed if (parsed and screen.copilot_ready()) else None
+            if confirmed and now - last_change >= 1.0:
+                exit_reason = "success"
+                break
+            if now - sent_at >= 45:
+                exit_reason = "usage_timeout"
+                break
+    finally:
         try:
-            text = run_pty(argv, workdir, parser, claude=claude,
-                           min_observe=min_observe, copilot=copilot)
-        except PtyAcquisitionError as exc:
-            if not copilot and str(exc) not in (
-                    "claude_not_ready", "claude_usage_unconfirmed"):
-                raise
-            # 一時的な取得失敗は、終了確認後に新しいプロセスで1回だけ再試行する。
-            log(f"{account_id}: route=pty retrying once")
-            text = run_pty(argv, workdir, parser, claude=claude,
-                           min_observe=min_observe, copilot=copilot)
-    except PtyAcquisitionError as exc:
-        acct = blank(account_id, label, provider=provider)
-        acct["fetched_at"] = None
-        acct["error"] = str(exc)
-        log(f"{account_id}: route=pty error={acct['error']}")
-        return acct
-    except CleanupError as exc:
-        acct = blank(account_id, label, provider=provider)
-        if copilot:
-            acct["fetched_at"] = None
-        acct["error"] = str(exc)
-        log(f"{account_id}: route=pty error={acct['error']}")
-        fields = ("stage", "syscall", "signal", "errno", "child_reaped",
-                  "usage_sent", "usage_parse_status")
-        diagnostics = {key: exc.diagnostics.get(key) for key in fields}
-        log(f"{account_id}: cleanup_diag="
-            f"{json.dumps(diagnostics, sort_keys=True)}")
-        if exc.confirmation_diagnostics is not None:
-            confirmation = {key: exc.confirmation_diagnostics.get(key)
-                            for key in fields}
-            log(f"{account_id}: cleanup_confirmation_diag="
-                f"{json.dumps(confirmation, sort_keys=True)}")
-        return acct
-    except Exception:
-        text = None
-    if text is None:
-        log(f"{account_id}: route=pty no_text")
-    else:
-        acct = parser(text)
-        log(f"{account_id}: route=pty parsed={acct['status']} "
-            f"text_len={len(text)}")
-        if acct["status"] == "ok":
-            return acct
-    if not text:
-        acct = blank(account_id, label, provider=provider)
-    acct["fetched_at"] = None
-    acct["error"] = "parse_failed"
-    return acct
-
-
-def fetch_claude(account_id="claude-code", label="Claude Code", cli="claude"):
-    """Claude Codeの利用枠を取得する。"""
-    argv = [resolve_cli(cli), "--ax-screen-reader"]
-    # モデル別枠の見出し自体が必須枠より遅れて描かれることがあるため、
-    # 送信後10秒は観察を続けてから完了判定に入る。
-    return fetch_via_pty(
-        account_id, label, argv,
-        lambda t: parse_claude_screen(t, account_id, label),
-        claude=True, min_observe=10.0, provider="claude")
+            if sent and screen.copilot_ready():
+                try:
+                    os.write(fd, b"/exit\r")
+                except OSError:
+                    pass
+            stop_process(proc, pty_fd=fd, grace=0.2)
+        finally:
+            os.close(fd)
+    if sent and confirmed is None:
+        latest = screen.text() if screen.decoded() else ""
+        confirmed = (
+            copilot_status_fallback(latest, account_id, label)
+            or copilot_status_fallback(before, account_id, label)
+        )
+    if not sent:
+        log(f"{account_id}: exit_reason={exit_reason} waiting={screen.copilot_waiting()}")
+        raise PtyError("copilot_not_ready")
+    if confirmed is None:
+        log(f"{account_id}: exit_reason={exit_reason} usage_unconfirmed")
+        raise PtyError("copilot_usage_unconfirmed")
+    return confirmed
 
 
 def fetch_copilot(account_id="copilot", label="GitHub Copilot", cli="copilot",
-                  workdir=None, use_login_shell=True):
-    """Copilotの利用枠を取得する。"""
+                  workdir=None, use_login_shell=False):
+    """GitHub Copilot CLI の利用枠を不要な読み込みを抑えて取得する。"""
     if not isinstance(cli, str) or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", cli):
-        acct = blank(account_id, label, provider="copilot")
-        acct["fetched_at"] = None
+        acct = blank_account(account_id, label, provider="copilot")
         acct["error"] = "cli_missing"
         return acct
-    # CLIが使う対話シェルの環境を読み込み、execで終了対象を限定する。
-    # デタッチした子の残存を避けるため、Copilotは専用PTYだけで取得する。
-    if use_login_shell:
-        argv = ["zsh", "-ic", f"exec {cli} --screen-reader --no-auto-update"]
-    else:
-        argv = [resolve_cli(cli), "--screen-reader", "--no-auto-update"]
-    return fetch_via_pty(
-        account_id, label, argv,
-        lambda t: parse_copilot_screen(t, account_id, label),
-        copilot=True, copilot_workdir=workdir, provider="copilot")
+    flags = ["--screen-reader", "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions"]
+    argv = (
+        ["zsh", "-ic", f"exec {cli} {' '.join(flags)}"]
+        if use_login_shell
+        else [resolve_cli(cli), *flags]
+    )
+    try:
+        resolved_workdir = copilot_usage_workdir(workdir)
+        try:
+            return run_copilot_pty(argv, resolved_workdir, account_id, label)
+        except PtyError:
+            log(f"{account_id}: retrying once")
+            return run_copilot_pty(argv, resolved_workdir, account_id, label)
+    except (PtyError, OSError) as exc:
+        acct = blank_account(account_id, label, provider="copilot")
+        acct["error"] = str(exc) if isinstance(exc, PtyError) else "io_error"
+        log(f"{account_id}: error={acct['error']}")
+        return acct
 
+
+# Antigravity CLI PTY
 
 def parse_antigravity_timestamp(value):
-    """タイムゾーン付きのリセット時刻・観測時刻をUTCのdatetimeへ変換する。"""
+    """タイムゾーン付きのリセット時刻をローカル時刻のdatetimeへ変換する。"""
     normalized = re.sub(
         r"\.(\d+)(?=Z|[+-]\d\d:\d\d$)",
         lambda m: "." + m[1][:6].ljust(6, "0"),
@@ -1627,102 +1297,51 @@ def parse_antigravity_timestamp(value):
     stamp = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
     if stamp.tzinfo is None:
         raise ValueError("missing timezone")
-    return stamp.astimezone(timezone.utc)
+    return stamp.astimezone()
 
 
-def read_antigravity_quota(path=None):
-    """保存済みの Antigravity CLI 利用枠JSONを読み取る。"""
-    target = path or ANTIGRAVITY_QUOTA_PATH
-    try:
-        with open(target, encoding="utf-8") as fh:
-            data = json.load(fh)
-        observed_raw = data.get("observed_at")
-        quota = data.get("quota")
-        if not isinstance(observed_raw, str) or not isinstance(quota, dict) or not quota:
-            return None, None
-        return parse_antigravity_timestamp(observed_raw), quota
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None, None
-
-
-def parse_antigravity_quota(payload, observed_at, exclude_bucket_prefixes=()):
-    """Antigravity CLI の statusLine 通知から保存対象の利用枠を検証・抽出する。"""
+def parse_antigravity_windows(payload, observed_at, exclude_bucket_prefixes=()):
+    """agy の利用枠 JSON から表示用の枠一覧を作る。"""
     raw_quota = payload.get("quota") if isinstance(payload, dict) else None
     if not isinstance(raw_quota, dict):
-        return {}
-    excluded_prefixes = tuple(str(p) for p in (exclude_bucket_prefixes or ()) if p)
-    quota = {}
+        return []
+    excluded = tuple(str(p) for p in (exclude_bucket_prefixes or ()) if p)
+    windows = []
     for bucket_id, value in raw_quota.items():
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", bucket_id) or not isinstance(value, dict):
             continue
-        if excluded_prefixes and bucket_id.startswith(excluded_prefixes):
+        if excluded and bucket_id.startswith(excluded):
             continue
+        disabled = value.get("disabled", False)
+        if type(disabled) is not bool:
+            continue
+        if disabled:
+            windows.append({"name": bucket_id, "disabled": True})
+            continue
+        win = {"name": bucket_id}
+        frac = value.get("remaining_fraction")
+        amt = value.get("remaining_amount")
+        if type(frac) in (int, float) and math.isfinite(frac) and 0 <= frac <= 1:
+            win["remaining_percent"] = round(frac * 100.0, 2)
+        elif type(amt) in (int, float) and math.isfinite(amt) and amt >= 0:
+            win["remaining_amount"] = amt
+        else:
+            continue
+        reset_time = value.get("reset_time")
+        reset_secs = value.get("reset_in_seconds")
         try:
-            disabled = value.get("disabled", False)
-            if type(disabled) is not bool:
-                raise ValueError("invalid disabled flag")
-            if disabled:
-                quota[bucket_id] = {"disabled": True}
-                continue
-            bucket = {}
-            for field in ("remaining_fraction", "remaining_amount"):
-                number = value.get(field)
-                if number is None:
-                    continue
-                if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
-                    raise ValueError("invalid remaining quota")
-                if field == "remaining_fraction" and number > 1:
-                    raise ValueError("invalid remaining fraction")
-                bucket[field] = number
-            if not bucket:
-                raise ValueError("incomplete quota bucket")
-            reset_time = value.get("reset_time")
-            if reset_time not in (None, ""):
-                bucket["reset_time"] = parse_antigravity_timestamp(reset_time).isoformat()
-            elif value.get("reset_in_seconds") is not None:
-                seconds = value["reset_in_seconds"]
-                if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
-                    raise ValueError("invalid reset interval")
-                bucket["reset_in_seconds"] = seconds
-                bucket["reset_time"] = (observed_at + timedelta(seconds=seconds)).isoformat()
-            quota[bucket_id] = bucket
-        except (OverflowError, TypeError, ValueError):
-            continue
-    return quota
+            if isinstance(reset_time, str) and reset_time:
+                win["resets_at"] = parse_antigravity_timestamp(reset_time).isoformat(timespec="seconds")
+            elif type(reset_secs) in (int, float) and math.isfinite(reset_secs) and reset_secs >= 0:
+                win["resets_at"] = (observed_at + timedelta(seconds=reset_secs)).astimezone().isoformat(timespec="seconds")
+        except (OverflowError, ValueError):
+            pass
+        windows.append(win)
+    return windows
 
 
-def save_antigravity_quota(quota, observed_at, path=None):
-    """収集した Antigravity CLI の利用枠を原子的に保存する。"""
-    target = path or ANTIGRAVITY_QUOTA_PATH
-    _, previous_quota = read_antigravity_quota(target)
-    previous_quota = previous_quota or {}
-    for bucket_id, bucket in quota.items():
-        seconds = bucket.get("reset_in_seconds")
-        if seconds is None:
-            continue
-        try:
-            previous_bucket = previous_quota[bucket_id]
-            previous_reset = parse_antigravity_timestamp(previous_bucket["reset_time"])
-            previous_seconds = previous_bucket.get("reset_in_seconds")
-        except (AttributeError, KeyError, TypeError, ValueError):
-            previous_reset, previous_seconds = None, None
-        # 同じ表示では期限を延ばさず、期限後に残量が変われば新しい期限を使う。
-        if previous_reset and (
-            abs((previous_reset - parse_antigravity_timestamp(bucket["reset_time"])).total_seconds()) <= 1
-            or previous_seconds == seconds and (
-                observed_at < previous_reset
-                or all(previous_bucket.get(key) == bucket.get(key)
-                       for key in ("remaining_fraction", "remaining_amount"))
-            )
-        ):
-            bucket["reset_time"] = previous_reset.isoformat()
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    write_json(target, {"observed_at": observed_at.isoformat(), "quota": quota})
-
-
-def run_antigravity_pty(argv_base, workdir):
-    """公式 agy を専用PTYと一時statusLine設定で起動し、プロンプトを送らず残量通知を受け取る。"""
-    os.makedirs(workdir, exist_ok=True)
+def run_antigravity_pty(argv_base):
+    """公式 agy を一時 statusLine 設定で起動し、プロンプト送信なしで残量 JSON を受け取る。"""
     with tempfile.TemporaryDirectory(prefix="agy-quota-") as tmpdir:
         out_path = os.path.join(tmpdir, "capture.json")
         hook_path = os.path.join(tmpdir, "capture-statusline.py")
@@ -1743,19 +1362,14 @@ def run_antigravity_pty(argv_base, workdir):
             )
         os.chmod(hook_path, 0o700)
         settings = json.dumps({"statusLine": {"type": "command", "command": hook_path}})
-        argv = list(argv_base) + ["--settings", settings]
-        pid, fd = pty.fork()
-        if pid == 0:  # child
-            exec_pty_child(argv, workdir, copilot=False)
-        cleanup_state = CleanupState(pid)
+        proc, fd = start_pty_process(list(argv_base) + ["--settings", settings], WORKDIR, PTY_ROWS, PTY_COLS)
         output = b""
         answered = {}
         payload = None
-        clock = time.monotonic
-        start = clock()
+        start = time.monotonic()
         try:
-            while clock() - start < AGY_TIMEOUT:
-                r, _, _ = select.select([fd], [], [], 0.25)
+            while time.monotonic() - start < AGY_TIMEOUT:
+                r, _, _ = select.select([fd], [], [], 0.2)
                 if r:
                     try:
                         chunk = os.read(fd, 65536)
@@ -1775,199 +1389,275 @@ def run_antigravity_pty(argv_base, workdir):
         finally:
             try:
                 try:
-                    os.set_blocking(fd, False)
-                except OSError as exc:
-                    raise CleanupError(
-                        "cleanup_unconfirmed", stage="prepare_drain",
-                        syscall="set_blocking", signal=None, errno=exc.errno,
-                        child_reaped=cleanup_state.reaped) from exc
-                cleanup_state.pty_fd = fd
-                try:
                     os.write(fd, b"/exit\r")
                 except OSError:
                     pass
-                time.sleep(0.3)
-                stop_owned_group(cleanup_state)
+                stop_process(proc, pty_fd=fd, grace=0.2)
             finally:
                 os.close(fd)
         if not isinstance(payload, dict):
-            raise PtyAcquisitionError("antigravity_quota_unconfirmed")
+            raise PtyError("antigravity_quota_unconfirmed")
         return payload
 
 
 def fetch_antigravity(account_id="antigravity", label="Antigravity CLI", cli="agy",
                       exclude_bucket_prefixes=()):
-    """公式 Antigravity CLI の起動時 statusLine 経由で利用枠を収集・保存する。"""
-    acct = blank(account_id, label, provider="antigravity")
-    acct["fetched_at"] = None
+    """公式 Antigravity CLI の起動時 statusLine 経由で利用枠を収集する。"""
+    acct = blank_account(account_id, label, provider="antigravity")
     agy = shutil.which(cli, path=augmented_path())
     if not agy:
         acct["error"] = "cli_missing"
         return acct
     try:
         try:
-            payload = run_antigravity_pty([agy], WORKDIR)
-        except PtyAcquisitionError:
-            log(f"{account_id}: route=pty retrying once")
-            payload = run_antigravity_pty([agy], WORKDIR)
-    except (PtyAcquisitionError, CleanupError) as exc:
-        acct["error"] = str(exc)
-        log(f"{account_id}: route=pty error={acct['error']}")
+            payload = run_antigravity_pty([agy])
+        except PtyError:
+            log(f"{account_id}: retrying once")
+            payload = run_antigravity_pty([agy])
+    except (PtyError, OSError) as exc:
+        acct["error"] = str(exc) if isinstance(exc, PtyError) else "io_error"
+        log(f"{account_id}: error={acct['error']}")
         return acct
     observed_at = datetime.now(timezone.utc)
-    quota = parse_antigravity_quota(
-        payload, observed_at, exclude_bucket_prefixes=exclude_bucket_prefixes
-    )
-    if not quota:
+    windows = parse_antigravity_windows(payload, observed_at, exclude_bucket_prefixes=exclude_bucket_prefixes)
+    if not windows:
         acct["error"] = "parse_failed"
         return acct
-    save_antigravity_quota(quota, observed_at)
-    windows = []
-    for bucket_id, item in quota.items():
-        if not isinstance(item, dict) or item.get("disabled"):
-            continue
-        frac = item.get("remaining_fraction")
-        if isinstance(frac, (int, float)) and not isinstance(frac, bool) and math.isfinite(frac):
-            win = {"name": bucket_id, "remaining_percent": min(100.0, max(0.0, frac * 100.0))}
-            reset_raw = item.get("reset_time")
-            if isinstance(reset_raw, str) and reset_raw:
-                try:
-                    win["resets_at"] = datetime.fromisoformat(
-                        reset_raw.replace("Z", "+00:00")
-                    ).astimezone().isoformat(timespec="seconds")
-                except ValueError:
-                    pass
-            windows.append(win)
     acct["status"] = "ok"
     acct["fetched_at"] = observed_at.astimezone().isoformat(timespec="seconds")
     acct["windows"] = windows
-    metadata_status(acct, "not_observed", "not_observed", reset_status(windows))
+    return acct
+
+
+# Orca 管理の Antigravity アカウント
+
+def orca_ms_to_iso(value):
+    """Orca のミリ秒時刻をローカル時刻の ISO 8601 文字列へ変換する。"""
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value / 1000.0).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def orca_antigravity_bucket_id(bucket):
+    """Orca の利用枠表記を agy 側のバケット名（gemini-5h 等）へ正規化する。"""
+    group = str(bucket.get("group") or "").strip().lower()
+    name = str(bucket.get("name") or "").strip().lower()
+    window_name = str(bucket.get("windowName") or "").strip().lower()
+    window_mins = bucket.get("windowMinutes")
+    prefix = "gemini" if ("gemini" in group or (not group and "gemini" in name)) else "3p"
+    if window_mins == 300 or "five hour" in name or "five hour" in window_name:
+        suffix = "5h"
+    elif window_mins == 10080 or "weekly" in name or "weekly" in window_name:
+        suffix = "weekly"
+    elif type(window_mins) in (int, float) and math.isfinite(window_mins) and window_mins > 0:
+        suffix = f"{int(window_mins)}m"
+    else:
+        suffix = re.sub(r"[^a-z0-9]+", "-", (window_name or name)).strip("-") or "quota"
+    return f"{prefix}-{suffix}"
+
+
+def parse_orca_antigravity_windows(rate_limits, exclude_bucket_prefixes=()):
+    """Orca の利用枠から表示用の枠一覧を作る。"""
+    excluded = tuple(str(p) for p in (exclude_bucket_prefixes or ()) if p)
+    raw_buckets = rate_limits.get("buckets")
+    candidates = []
+    if isinstance(raw_buckets, list) and raw_buckets:
+        for bucket in raw_buckets:
+            if isinstance(bucket, dict):
+                candidates.append((orca_antigravity_bucket_id(bucket), bucket))
+    else:
+        for key, bucket_id in (("session", "gemini-5h"), ("weekly", "gemini-weekly")):
+            slot = rate_limits.get(key)
+            if isinstance(slot, dict):
+                candidates.append((bucket_id, slot))
+
+    windows = []
+    seen = set()
+    for bucket_id, entry in candidates:
+        if bucket_id in seen:
+            continue
+        if excluded and bucket_id.startswith(excluded):
+            continue
+        used = entry.get("usedPercent")
+        if type(used) not in (int, float) or not math.isfinite(used) or not (0 <= used <= 100):
+            continue
+        win = {
+            "name": bucket_id,
+            "remaining_percent": round(100.0 - used, 2),
+        }
+        resets_at = orca_ms_to_iso(entry.get("resetsAt"))
+        if resets_at:
+            win["resets_at"] = resets_at
+        seen.add(bucket_id)
+        windows.append(win)
+
+    order = {"gemini-5h": 0, "gemini-weekly": 1, "3p-5h": 2, "3p-weekly": 3}
+    windows.sort(key=lambda w: (order.get(w["name"], 99), w["name"]))
+    return windows
+
+
+def run_orca_account_list(cli="orca"):
+    """起動中の Orca から管理アカウント一覧と利用枠 JSON を読み取る。"""
+    orca_bin = shutil.which(cli, path=augmented_path())
+    if not orca_bin:
+        return None, "cli_missing"
+    try:
+        proc = subprocess.run(
+            [orca_bin, "account", "list", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=ORCA_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except OSError:
+        return None, "io_error"
+    if proc.returncode != 0:
+        combined = f"{proc.stderr}\n{proc.stdout}".lower()
+        if "runtime_unavailable" in combined or "not running" in combined:
+            return None, "orca_unavailable"
+        if "runtime_access_denied" in combined:
+            return None, "orca_access_denied"
+        return None, "orca_error"
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None, "parse_failed"
+    if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("result"), dict):
+        return None, "parse_failed"
+    return data["result"], None
+
+
+def fetch_antigravity_orca(account_id, label, orca_account, cli="orca",
+                           exclude_bucket_prefixes=(), orca_cache=None):
+    """Orca の管理アカウント一覧から、指定アカウントの Antigravity 利用枠を取り出す。"""
+    acct = blank_account(account_id, label, provider="antigravity")
+    if orca_cache is not None:
+        lock, cache = orca_cache
+        with lock:
+            if cli not in cache:
+                cache[cli] = run_orca_account_list(cli)
+            result, err = cache[cli]
+    else:
+        result, err = run_orca_account_list(cli)
+
+    if err:
+        acct["error"] = err
+        log(f"{account_id}: error={err}")
+        return acct
+
+    target = str(orca_account).strip()
+    target_lower = target.lower()
+    rate_limits_root = result.get("rateLimits") if isinstance(result.get("rateLimits"), dict) else {}
+    entries = rate_limits_root.get("antigravityAccounts")
+    matched = None
+    if isinstance(entries, list):
+        entries = [entry for entry in entries if isinstance(entry, dict)]
+        matched = next((e for e in entries if str(e.get("accountId") or "").strip() == target), None)
+        if matched is None:
+            by_email = [
+                e for e in entries
+                if target_lower and str(e.get("email") or "").strip().lower() == target_lower
+            ]
+            # 同じメールアドレスが複数の組織にある場合は、別アカウントの残量を表示しないよう ID の指定を求める。
+            if len(by_email) > 1:
+                acct["error"] = "orca_account_ambiguous"
+                log(f"{account_id}: error={acct['error']}")
+                return acct
+            matched = by_email[0] if by_email else None
+
+    if matched is None:
+        ag_root = result.get("antigravity") if isinstance(result.get("antigravity"), dict) else {}
+        registered = ag_root.get("accounts") if isinstance(ag_root.get("accounts"), list) else []
+        known = any(
+            isinstance(item, dict) and (
+                str(item.get("id") or "").strip() == target
+                or str(item.get("email") or "").strip().lower() == target_lower
+            )
+            for item in registered
+        )
+        acct["error"] = "rate_limits_unavailable" if known else "account_not_found"
+        log(f"{account_id}: error={acct['error']}")
+        return acct
+
+    rate_limits = matched.get("rateLimits")
+    if not isinstance(rate_limits, dict) or rate_limits.get("status") != "ok":
+        status = rate_limits.get("status") if isinstance(rate_limits, dict) else None
+        acct["error"] = f"orca_status:{status}" if isinstance(status, str) and status else "rate_limits_unavailable"
+        log(f"{account_id}: error={acct['error']}")
+        return acct
+
+    windows = parse_orca_antigravity_windows(rate_limits, exclude_bucket_prefixes=exclude_bucket_prefixes)
+    if not windows:
+        acct["error"] = "parse_failed"
+        return acct
+
+    acct["status"] = "ok"
+    acct["fetched_at"] = orca_ms_to_iso(rate_limits.get("updatedAt")) or now_local().isoformat(timespec="seconds")
+    acct["windows"] = windows
     return acct
 
 
 # 定期収集
 
-def build_account_job(spec):
-    """設定エントリから収集関数を構築する。"""
+def fetch_account(spec, orca_cache=None):
+    """設定の provider に応じた取得処理を呼び、例外も失敗状態のアカウント項目にして返す。"""
     account_id = spec["id"]
     label = spec["label"]
     provider = spec["provider"]
-    if provider == "codex":
-        return lambda: fetch_codex(
-            account_id,
-            label,
-            cli=spec.get("command") or "codex",
-            codex_home=spec.get("codex_home"),
-            use_login_shell=bool(spec.get("use_login_shell", False)),
-            exclude_limit_ids=spec.get("exclude_limit_ids") or (),
-        )
-    if provider == "claude":
-        return lambda: fetch_claude(
-            account_id,
-            label,
-            cli=spec.get("command") or "claude",
-        )
-    if provider == "copilot":
-        return lambda: fetch_copilot(
-            account_id,
-            label,
-            cli=spec.get("command") or "copilot",
-            workdir=spec.get("workdir"),
-            use_login_shell=bool(spec.get("use_login_shell", True)),
-        )
-    if provider == "antigravity":
-        return lambda: fetch_antigravity(
-            account_id,
-            label,
-            cli=spec.get("command") or "agy",
-            exclude_bucket_prefixes=spec.get("exclude_bucket_prefixes") or (),
-        )
-    raise ValueError(f"unsupported provider: {provider}")
-
-
-def run_account(spec, job):
-    """同じアカウントの協調実行をロックし、失敗時も対象IDを維持する。"""
-    account_id = spec["id"]
-    label = spec["label"]
-    provider = spec["provider"]
-    short_label = spec.get("short_label") or label
-    failed = blank(account_id, label, provider=provider, short_label=short_label)
-    failed["fetched_at"] = None
+    short_label = spec["short_label"]
     try:
-        os.makedirs(LOCK_DIR, exist_ok=True)
-        with open(os.path.join(LOCK_DIR, account_id + ".lock"), "a+b") as lock:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                failed["error"] = "collection_busy"
-                return failed
-            started = b"\ncollection_started\n"
-            finished = b"\ncollection_finished\n"
-            lock.seek(0, os.SEEK_END)
-            lock.seek(max(0, lock.tell() - 128))
-            tail = lock.read(128)
-            if (tail.endswith(b"\ncleanup_unconfirmed\n")
-                    or tail.rfind(started) > tail.rfind(finished)):
-                failed["error"] = "cleanup_unconfirmed"
-                return failed
-            # 終了後の書込みが拒否されても、未完了の開始記録を残す。
-            lock.write(started)
-            lock.flush()
-            try:
-                result = job()
-            except Exception as exc:
-                failed["error"] = f"exception:{type(exc).__name__}"
-                return failed
-            result["provider"] = provider
-            result["short_label"] = short_label
-            if result.get("error") in (
-                    "cleanup_unconfirmed", "cleanup_timeout", "invalid_owned_group"):
-                return result
-            lock.write(finished)
-            lock.flush()
-            return result
-    except OSError:
-        failed["error"] = "lock_error"
-        return failed
-
-
-def run_worker(spec, config_path=None):
-    """各アカウントを独立プロセスで実行し、forkとスレッドの競合を避ける。"""
-    cmd = [sys.executable, "-B", os.path.abspath(__file__)]
-    if config_path:
-        cmd.extend(["--config", config_path])
-    cmd.extend(["--worker", spec["id"]])
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    return spec, proc
-
-
-def collect_worker_result(spec, proc):
-    """ワーカープロセスの標準出力からアカウント結果を読み取る。"""
-    account_id = spec["id"]
-    label = spec["label"]
-    failed = blank(
-        account_id, label,
-        provider=spec["provider"],
-        short_label=spec.get("short_label") or label,
-    )
-    failed["fetched_at"] = None
-    try:
-        stdout, _ = proc.communicate(timeout=TIMEOUT + 60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        failed["error"] = "worker_timeout"
-        return failed
-    if stdout:
-        try:
-            parsed = json.loads(stdout)
-            if isinstance(parsed, dict) and parsed.get("id") == account_id:
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    failed["error"] = "worker_failed"
-    return failed
+        if provider == "codex":
+            result = fetch_codex(
+                account_id,
+                label,
+                cli=spec.get("command") or "codex",
+                codex_home=spec.get("codex_home"),
+                use_login_shell=bool(spec.get("use_login_shell", False)),
+                exclude_limit_ids=spec.get("exclude_limit_ids") or (),
+            )
+        elif provider == "claude":
+            result = fetch_claude(account_id, label, cli=spec.get("command") or "claude")
+        elif provider == "copilot":
+            result = fetch_copilot(
+                account_id,
+                label,
+                cli=spec.get("command") or "copilot",
+                workdir=spec.get("workdir"),
+                use_login_shell=bool(spec.get("use_login_shell", False)),
+            )
+        elif provider == "antigravity":
+            orca_account = spec.get("orca_account")
+            if orca_account:
+                result = fetch_antigravity_orca(
+                    account_id,
+                    label,
+                    orca_account,
+                    cli=spec.get("command") or "orca",
+                    exclude_bucket_prefixes=spec.get("exclude_bucket_prefixes") or (),
+                    orca_cache=orca_cache,
+                )
+            else:
+                result = fetch_antigravity(
+                    account_id,
+                    label,
+                    cli=spec.get("command") or "agy",
+                    exclude_bucket_prefixes=spec.get("exclude_bucket_prefixes") or (),
+                )
+        else:
+            raise ValueError(f"unsupported provider: {provider}")
+    except Exception as exc:
+        result = blank_account(account_id, label, provider=provider, short_label=short_label)
+        result["error"] = f"exception:{type(exc).__name__}"
+    result["provider"] = provider
+    result["short_label"] = short_label
+    return result
 
 
 def notify_widget():
@@ -1991,35 +1681,27 @@ def main(argv=None):
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config")
     pre_args, _ = pre_parser.parse_known_args(argv)
-    resolved_config, configured_accounts = load_config(pre_args.config)
-
-    all_jobs = [(spec, build_account_job(spec)) for spec in configured_accounts]
-    core_specs = [spec for spec in configured_accounts if spec["provider"] != "antigravity"]
-    core_ids = {spec["id"] for spec in core_specs}
+    configured_accounts = load_config(pre_args.config)
     all_ids = [spec["id"] for spec in configured_accounts]
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="設定ファイル（config.json）のパス")
     parser.add_argument("--account", choices=all_ids)
     parser.add_argument("--stdout", action="store_true")
-    parser.add_argument("--worker", choices=all_ids, help=argparse.SUPPRESS)
-    parser.add_argument("--wait", action="store_true",
-                        help="進行中の収集があれば完了を待ち、直近の結果があれば再実行を省く")
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="進行中の収集があれば完了を待ち、直近の結果があれば再実行を省く",
+    )
     args = parser.parse_args(argv)
-    if args.worker and (args.account or args.stdout or args.wait):
-        parser.error("--worker cannot be combined with other options")
     if bool(args.account) != args.stdout:
         parser.error("--account and --stdout must be used together")
+
     os.environ["PATH"] = augmented_path()
     os.makedirs(DATA_DIR, exist_ok=True)
-    if args.worker:
-        spec, job = next(item for item in all_jobs if item[0]["id"] == args.worker)
-        acct = run_account(spec, job)
-        print(json.dumps(acct, ensure_ascii=False))
-        return 0 if acct["status"] == "ok" else 1
     if args.stdout:
-        spec, job = next(item for item in all_jobs if item[0]["id"] == args.account)
-        acct = run_account(spec, job)
+        spec = next(s for s in configured_accounts if s["id"] == args.account)
+        acct = fetch_account(spec)
         print(json.dumps(acct, ensure_ascii=False))
         return 0 if acct["status"] == "ok" else 1
 
@@ -2042,36 +1724,23 @@ def main(argv=None):
             except OSError:
                 pass
 
-        started_at = now_local().isoformat(timespec="seconds")
-        write_heartbeat(started_at, [], "running", total=len(core_specs))
-        # PTYのforkを親プロセス内でスレッドと併用しないよう、先に全ワーカーを起動する。
-        procs = [run_worker(spec, resolved_config) for spec, _ in all_jobs]
         results = {}
-        completed_ids = []
-        if procs:
-            with ThreadPoolExecutor(max_workers=len(procs)) as pool:
-                futures = {
-                    pool.submit(collect_worker_result, spec, proc): spec["id"]
-                    for spec, proc in procs
-                }
+        if configured_accounts:
+            orca_cache = (threading.Lock(), {})
+            with ThreadPoolExecutor(max_workers=len(configured_accounts)) as pool:
+                futures = [pool.submit(fetch_account, spec, orca_cache) for spec in configured_accounts]
                 for future in as_completed(futures):
                     acct = future.result()
                     results[acct["id"]] = acct
                     log(f"{acct['id']}: status={acct['status']} error={acct['error']}")
-                    if acct["id"] in core_ids:
-                        completed_ids.append(acct["id"])
-                        write_heartbeat(started_at, completed_ids, "running", total=len(core_specs))
 
-        accounts = [results[spec["id"]] for spec in core_specs]
+        accounts = [results[spec["id"]] for spec in configured_accounts]
         payload = {
-            "schema_version": 2,
-            "collector_version": COLLECTOR_VERSION,
             "generated_at": now_local().isoformat(timespec="seconds"),
             "accounts": accounts,
         }
         write_json(OUT_PATH, payload)
         log(f"wrote {OUT_PATH}")
-        write_heartbeat(started_at, [a["id"] for a in accounts], "done", total=len(core_specs))
     notify_widget()
     return 0
 

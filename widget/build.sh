@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Builds, signs and installs the AI Usage widget app, then registers its extension.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,17 +16,86 @@ SKIP_REGISTER="${SKIP_REGISTER:-0}"
 
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macos14.0"
-# chronod caches widget descriptors by CFBundleVersion; bump on every build so updates take effect.
-BUILD_VERSION="$(date +%Y%m%d%H%M%S)"
+DATA_DIR_REL_CLEAN="${DATA_DIR_REL#/}"
+DATA_DIR_REL_CLEAN="${DATA_DIR_REL_CLEAN%/}"
+BUILD_FINGERPRINT="$(
+  cd "${SCRIPT_DIR}"
+  {
+    printf '%s\n' "${TARGET}" "${APP_NAME}" "${APP_BUNDLE_ID}" "${DATA_DIR_REL_CLEAN}"
+    shasum -a 256 build.sh entitlements.plist.template App/AIUsageApp.swift \
+      Shared/UsageModels.swift Shared/UsageViews.swift Extension/AIUsageWidget.swift
+  } | shasum -a 256 | cut -d ' ' -f 1
+)"
 
-if [[ "${SKIP_REGISTER}" != "1" && -d "${EXT_BUNDLE}" ]]; then
-  pluginkit -r "${EXT_BUNDLE}" >/dev/null 2>&1 || true
+# Whether PlugInKit lists the extension at this install path.
+widget_is_registered() {
+  local ext_path
+  ext_path="$(CDPATH= cd -- "${INSTALL_DIR}" && pwd -P)/${APP_NAME}.app/Contents/PlugIns/${EXT_NAME}.appex"
+  pluginkit -m -A -D -v -i "${EXT_BUNDLE_ID}" 2>/dev/null |
+    awk -F '\t' -v path="${ext_path}" '$NF == path { found = 1 } END { exit !found }'
+}
+
+# Registers the app and its extension, then reloads the widget.
+register_widget() {
+  echo "Registering ${APP_NAME}.app..."
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R "${APP_BUNDLE}"
+  pluginkit -a "${EXT_BUNDLE}"
+  if ! widget_is_registered; then
+    sleep 1
+    pluginkit -a "${EXT_BUNDLE}"
+  fi
+  "${APP_BUNDLE}/Contents/MacOS/${APP_EXEC}" --reload-widget >/dev/null 2>&1 || true
+}
+
+# Whether an app bundle is complete, validly signed and built from the current inputs.
+matches_build() {
+  local bundle="$1" extension="$1/Contents/PlugIns/${EXT_NAME}.appex"
+  [[ -x "${bundle}/Contents/MacOS/${APP_EXEC}" && -x "${extension}/Contents/MacOS/${EXT_NAME}" ]] &&
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print AIUsageBuildFingerprint' "${bundle}/Contents/Info.plist" 2>/dev/null)" == "${BUILD_FINGERPRINT}" ]] &&
+    codesign --verify --deep --strict "${bundle}" 2>/dev/null
+}
+
+# Replaces the installed app with the staged build and registers it unless SKIP_REGISTER=1.
+install_app() {
+  if [[ "${SKIP_REGISTER}" != "1" && -d "${EXT_BUNDLE}" ]]; then
+    pluginkit -r "${EXT_BUNDLE}" >/dev/null 2>&1 || true
+  fi
+
+  mkdir -p "${INSTALL_DIR}"
+  rm -rf "${APP_BUNDLE}"
+  mv "${STAGE_APP}" "${APP_BUNDLE}"
+
+  if [[ "${SKIP_REGISTER}" != "1" ]]; then
+    register_widget
+  fi
+
+  echo "Installed: ${APP_BUNDLE} (bundle=${APP_BUNDLE_ID}, data=~/${DATA_DIR_REL_CLEAN})"
+}
+
+if matches_build "${APP_BUNDLE}"; then
+  if [[ "${SKIP_REGISTER}" != "1" ]] && ! widget_is_registered; then
+    register_widget
+  fi
+  exit 0
 fi
 
 TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/ai-usage-widget-build.XXXXXX")"
 trap 'rm -rf "${TMP_STAGE}"' EXIT
 
 STAGE_APP="${TMP_STAGE}/${APP_NAME}.app"
+if [[ -n "${AI_USAGE_WIDGET_ARCHIVE:-}" ]]; then
+  ditto -x -k "${AI_USAGE_WIDGET_ARCHIVE}" "${TMP_STAGE}"
+  if ! matches_build "${STAGE_APP}"; then
+    printf 'error: the archive does not match this widget build: %s\n' "${AI_USAGE_WIDGET_ARCHIVE}" >&2
+    exit 1
+  fi
+  install_app
+  exit 0
+fi
+
+# chronod caches widget descriptors by CFBundleVersion; bump on every build so updates take effect.
+BUILD_VERSION="$(date +%Y%m%d%H%M%S)"
+
 STAGE_MACOS="${STAGE_APP}/Contents/MacOS"
 STAGE_EXT="${STAGE_APP}/Contents/PlugIns/${EXT_NAME}.appex"
 STAGE_EXT_MACOS="${STAGE_EXT}/Contents/MacOS"
@@ -33,8 +103,6 @@ STAGE_EXT_MACOS="${STAGE_EXT}/Contents/MacOS"
 mkdir -p "${STAGE_MACOS}" "${STAGE_EXT_MACOS}"
 
 # Generate sandbox entitlements matching DATA_DIR_REL.
-DATA_DIR_REL_CLEAN="${DATA_DIR_REL#/}"
-DATA_DIR_REL_CLEAN="${DATA_DIR_REL_CLEAN%/}"
 ENTITLEMENTS_PATH="${TMP_STAGE}/entitlements.plist"
 export DATA_DIR_REL_CLEAN
 python3 - "${SCRIPT_DIR}/entitlements.plist.template" "${ENTITLEMENTS_PATH}" <<'PY'
@@ -95,6 +163,8 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 	<true/>
 	<key>AIUsageDataDirectoryRelativePath</key>
 	<string>${DATA_DIR_REL_CLEAN}</string>
+	<key>AIUsageBuildFingerprint</key>
+	<string>${BUILD_FINGERPRINT}</string>
 </dict>
 </plist>
 EOF
@@ -143,18 +213,4 @@ EOF
 codesign --force --sign - --entitlements "${ENTITLEMENTS_PATH}" "${STAGE_EXT}"
 codesign --force --sign - "${STAGE_APP}"
 
-mkdir -p "${INSTALL_DIR}"
-rm -rf "${APP_BUNDLE}"
-mv "${STAGE_APP}" "${APP_BUNDLE}"
-
-if [[ "${SKIP_REGISTER}" != "1" ]]; then
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R "${APP_BUNDLE}"
-  pluginkit -a "${EXT_BUNDLE}"
-  if ! pluginkit -m -i "${EXT_BUNDLE_ID}" 2>/dev/null | grep -q "${EXT_BUNDLE_ID}"; then
-    sleep 1
-    pluginkit -a "${EXT_BUNDLE}"
-  fi
-  "${APP_BUNDLE}/Contents/MacOS/${APP_EXEC}" --reload-widget >/dev/null 2>&1 || true
-fi
-
-echo "Installed: ${APP_BUNDLE} (bundle=${APP_BUNDLE_ID}, data=~/${DATA_DIR_REL_CLEAN})"
+install_app
