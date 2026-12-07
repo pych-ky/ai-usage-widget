@@ -63,13 +63,23 @@ matches_build() {
 
 # Replaces the installed app with the staged build and registers it unless SKIP_REGISTER=1.
 install_app() {
+  local incoming="${APP_BUNDLE}.new" previous="${APP_BUNDLE}.old"
+  mkdir -p "${INSTALL_DIR}"
+  rm -rf "${incoming}" "${previous}"
+  # Copy into the install folder before touching the current app, so a failed copy keeps it installed and registered.
+  if ! mv "${STAGE_APP}" "${incoming}"; then
+    rm -rf "${incoming}"
+    exit 1
+  fi
+
   if [[ "${SKIP_REGISTER}" != "1" && -d "${EXT_BUNDLE}" ]]; then
     pluginkit -r "${EXT_BUNDLE}" >/dev/null 2>&1 || true
   fi
-
-  mkdir -p "${INSTALL_DIR}"
-  rm -rf "${APP_BUNDLE}"
-  mv "${STAGE_APP}" "${APP_BUNDLE}"
+  if [[ -e "${APP_BUNDLE}" ]]; then
+    mv "${APP_BUNDLE}" "${previous}"
+  fi
+  mv "${incoming}" "${APP_BUNDLE}"
+  rm -rf "${previous}"
 
   if [[ "${SKIP_REGISTER}" != "1" ]]; then
     register_widget
