@@ -34,7 +34,8 @@ fi
 # 検証や配置で失敗したときに既存の定義を残すよう、定義は同じフォルダの一時ファイルに作り最後に差し替える
 PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 PLIST_TMP="${PLIST_PATH}.tmp"
-trap 'rm -f "${PLIST_TMP}"' EXIT
+PLIST_PREVIOUS="${PLIST_PATH}.previous"
+trap 'rm -f "${PLIST_TMP}" "${PLIST_PREVIOUS}"' EXIT
 export LABEL PYTHON_BIN DATA_DIR CONFIG_DEST SCHEDULE_CONFIG
 python3 - "${SCRIPT_DIR}/collector.plist.template" "${PLIST_TMP}" <<'PY'
 import json, os, sys
@@ -103,11 +104,25 @@ if [[ "${INSTALL_CONFIG}" == 1 ]]; then
 else
   echo "Kept existing ${CONFIG_DEST}"
 fi
+if [[ -f "${PLIST_PATH}" ]]; then
+  cp -p "${PLIST_PATH}" "${PLIST_PREVIOUS}"
+fi
 mv "${PLIST_TMP}" "${PLIST_PATH}"
 
 UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
+# 新しい定義を登録できなければ、定期収集が止まったままにならないよう前の定義に戻して登録し直す
+if ! launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"; then
+  if [[ -f "${PLIST_PREVIOUS}" ]]; then
+    mv "${PLIST_PREVIOUS}" "${PLIST_PATH}"
+    if launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"; then
+      echo "Failed to load the new LaunchAgent; reloaded the previous definition: ${PLIST_PATH}" >&2
+    else
+      echo "Failed to load the new LaunchAgent and to reload the previous definition: ${PLIST_PATH}" >&2
+    fi
+  fi
+  exit 1
+fi
 
 echo "Installed collector to ${DATA_DIR}"
 echo "Loaded LaunchAgent: ${LABEL} (${PLIST_PATH})"
