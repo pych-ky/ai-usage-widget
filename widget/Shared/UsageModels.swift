@@ -951,7 +951,7 @@ enum UsageLoader {
         }
 
         let parts = core.split(separator: ":")
-        guard let h = Int(parts[0]), h >= 1 && h <= 12 else { return nil }
+        guard let first = parts.first, let h = Int(first), h >= 1 && h <= 12 else { return nil }
         let m: Int
         if parts.count == 2 {
             guard let parsedM = Int(parts[1]), parsedM >= 0 && parsedM < 60 else { return nil }
