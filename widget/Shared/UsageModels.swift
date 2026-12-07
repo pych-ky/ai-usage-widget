@@ -140,6 +140,7 @@ struct AccountCardModel: Identifiable, Equatable {
     let rows: [QuotaRowModel]
     let footerNotes: [String]
     let errorMessage: String?
+    var notice: String? = nil
 }
 
 struct UsageSnapshot: Equatable {
@@ -147,6 +148,8 @@ struct UsageSnapshot: Equatable {
     let generatedAt: Date?
     let cards: [AccountCardModel]
     let nextSuggestedRefresh: Date
+    // Shown alone in place of every card, e.g. when config.json enables no account.
+    var notice: String? = nil
 }
 
 // MARK: - Loader & Formatter
@@ -219,7 +222,10 @@ enum UsageLoader {
             )
         }
 
-        if let configured = configAccounts, !configured.isEmpty {
+        var notice: String? = nil
+        if configAccounts?.isEmpty == true {
+            notice = "表示するアカウントがありません"
+        } else if let configured = configAccounts {
             let accountsByID = Dictionary(
                 (parsedUsage?.accounts ?? []).map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -278,7 +284,8 @@ enum UsageLoader {
             loadedAt: now,
             generatedAt: generatedAt,
             cards: cards,
-            nextSuggestedRefresh: max(nextRefresh, now.addingTimeInterval(60))
+            nextSuggestedRefresh: max(nextRefresh, now.addingTimeInterval(60)),
+            notice: notice
         )
     }
 
@@ -329,6 +336,24 @@ enum UsageLoader {
                     rows: [],
                     footerNotes: [],
                     errorMessage: "未取得（理由：\(reason)）"
+                ),
+                []
+            )
+        }
+
+        // The collector reports success with no windows or credits only when the config excludes every window.
+        if (account.windows ?? []).isEmpty && (account.credits ?? []).isEmpty {
+            return (
+                AccountCardModel(
+                    id: account.id,
+                    title: title,
+                    shortTitle: shortTitle,
+                    plan: account.plan,
+                    timestampText: timestampText,
+                    rows: [],
+                    footerNotes: [],
+                    errorMessage: nil,
+                    notice: "表示する枠はありません"
                 ),
                 []
             )

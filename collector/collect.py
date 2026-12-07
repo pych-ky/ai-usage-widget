@@ -665,6 +665,7 @@ def parse_codex_result(acct, result, exclude_limit_ids=()):
     ]
     plan = None
     windows = []
+    hidden = False
     for limit_id, entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -674,6 +675,10 @@ def parse_codex_result(acct, result, exclude_limit_ids=()):
             for val in identifiers if val is not None
             for ex in excluded
         ):
+            hidden = hidden or any(
+                isinstance(entry.get(slot), dict) and entry[slot].get("usedPercent") is not None
+                for slot in ("primary", "secondary")
+            )
             continue
         if plan is None and isinstance(entry.get("planType"), str):
             plan = entry["planType"]
@@ -701,7 +706,8 @@ def parse_codex_result(acct, result, exclude_limit_ids=()):
                 except (OverflowError, OSError, ValueError):
                     return False
             windows.append(window)
-    if not windows:
+    # 設定で全枠を除外した場合は、取得失敗ではなく表示する枠のない成功として返す。
+    if not windows and not hidden:
         return False
     acct["plan"] = plan
     acct["windows"] = windows
@@ -1420,7 +1426,8 @@ def fetch_antigravity(account_id="antigravity", label="Antigravity CLI", cli="ag
         return acct
     observed_at = datetime.now(timezone.utc)
     windows = parse_antigravity_windows(payload, observed_at, exclude_bucket_prefixes=exclude_bucket_prefixes)
-    if not windows:
+    # 設定で全枠を除外した場合は、取得失敗ではなく表示する枠のない成功として返す。
+    if not windows and not parse_antigravity_windows(payload, observed_at):
         acct["error"] = "parse_failed"
         return acct
     acct["status"] = "ok"
@@ -1603,7 +1610,8 @@ def fetch_antigravity_orca(account_id, label, orca_account, cli="orca",
         return acct
 
     windows = parse_orca_antigravity_windows(rate_limits, exclude_bucket_prefixes=exclude_bucket_prefixes)
-    if not windows:
+    # 設定で全枠を除外した場合は、取得失敗ではなく表示する枠のない成功として返す。
+    if not windows and not parse_orca_antigravity_windows(rate_limits):
         acct["error"] = "parse_failed"
         return acct
 
