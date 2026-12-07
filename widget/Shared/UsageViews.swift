@@ -152,6 +152,10 @@ struct AccountCardView: View {
                 Text(err)
                     .font(.system(size: compact ? 11.5 : 12.5))
                     .foregroundStyle(UsagePalette.amber)
+            } else if let notice = card.notice {
+                Text(notice)
+                    .font(.system(size: compact ? 11.5 : 12.5))
+                    .foregroundStyle(UsagePalette.textMuted)
             } else {
                 VStack(alignment: .leading, spacing: compact ? 4.5 : 6) {
                     ForEach(card.rows) { row in

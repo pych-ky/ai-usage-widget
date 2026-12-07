@@ -31,13 +31,19 @@ struct AIUsageWidgetView: View {
 
     var body: some View {
         Group {
-            switch family {
-            case .systemExtraLarge:
-                extraLargeBody
-            case .systemLarge:
-                largeBody
-            default:
-                mediumBody
+            if let notice = entry.snapshot.notice {
+                Text(notice)
+                    .font(.system(size: 13))
+                    .foregroundStyle(UsagePalette.textMuted)
+            } else {
+                switch family {
+                case .systemExtraLarge:
+                    extraLargeBody
+                case .systemLarge:
+                    largeBody
+                default:
+                    mediumBody
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -193,6 +199,11 @@ struct AIUsageWidgetView: View {
                     .font(.system(size: dense ? 10.5 : 11.5))
                     .foregroundStyle(UsagePalette.amber)
                     .lineLimit(1)
+            } else if let notice = card.notice {
+                Text(notice)
+                    .font(.system(size: dense ? 10.5 : 11.5))
+                    .foregroundStyle(UsagePalette.textMuted)
+                    .lineLimit(1)
             } else {
                 VStack(alignment: .leading, spacing: dense ? 1.5 : 2) {
                     ForEach(card.rows) { row in
@@ -251,6 +262,13 @@ struct AIUsageWidgetView: View {
                     .frame(width: compact ? 70 : 74, alignment: .trailing)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
+            } else if let notice = card.notice {
+                Spacer(minLength: 0)
+                Text(notice)
+                    .font(.system(size: compact ? 11 : 11.5))
+                    .foregroundStyle(UsagePalette.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             } else {
                 QuotaBarView(percent: nil, kind: .unknown, height: compact ? 5.5 : 6)
                 Text("未取得")
