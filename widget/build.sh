@@ -47,6 +47,12 @@ register_widget() {
   "${APP_BUNDLE}/Contents/MacOS/${APP_EXEC}" --reload-widget >/dev/null 2>&1 || true
 }
 
+# Escapes a value for a plist string element, so names and paths may contain &, < or >.
+# Newlines become &#10; because command substitution would drop trailing ones.
+xml_escape() {
+  python3 -c 'import sys; from xml.sax.saxutils import escape; sys.stdout.write(escape(sys.argv[1], {"\n": "&#10;"}))' "$1"
+}
+
 # Whether an app bundle is complete, validly signed and built from the current inputs.
 matches_build() {
   local bundle="$1" extension="$1/Contents/PlugIns/${EXT_NAME}.appex"
@@ -107,10 +113,11 @@ ENTITLEMENTS_PATH="${TMP_STAGE}/entitlements.plist"
 export DATA_DIR_REL_CLEAN
 python3 - "${SCRIPT_DIR}/entitlements.plist.template" "${ENTITLEMENTS_PATH}" <<'PY'
 import os, sys
+from xml.sax.saxutils import escape
 
 with open(sys.argv[1], encoding="utf-8") as fh:
     content = fh.read()
-content = content.replace("__DATA_DIR_REL__", os.environ["DATA_DIR_REL_CLEAN"])
+content = content.replace("__DATA_DIR_REL__", escape(os.environ["DATA_DIR_REL_CLEAN"]))
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     fh.write(content)
 PY
@@ -128,6 +135,8 @@ swiftc -O -parse-as-library -application-extension -target "${TARGET}" \
   "${SCRIPT_DIR}/Extension/AIUsageWidget.swift" \
   -o "${STAGE_EXT_MACOS}/${EXT_NAME}"
 
+APP_NAME_XML="$(xml_escape "${APP_NAME}")"
+DATA_DIR_REL_XML="$(xml_escape "${DATA_DIR_REL_CLEAN}")"
 cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -136,7 +145,7 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
 	<key>CFBundleDisplayName</key>
-	<string>${APP_NAME}</string>
+	<string>${APP_NAME_XML}</string>
 	<key>CFBundleExecutable</key>
 	<string>${APP_EXEC}</string>
 	<key>CFBundleIdentifier</key>
@@ -144,7 +153,7 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>${APP_NAME}</string>
+	<string>${APP_NAME_XML}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -162,7 +171,7 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>AIUsageDataDirectoryRelativePath</key>
-	<string>${DATA_DIR_REL_CLEAN}</string>
+	<string>${DATA_DIR_REL_XML}</string>
 	<key>AIUsageBuildFingerprint</key>
 	<string>${BUILD_FINGERPRINT}</string>
 </dict>
@@ -177,7 +186,7 @@ cat > "${STAGE_EXT}/Contents/Info.plist" <<EOF
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
 	<key>CFBundleDisplayName</key>
-	<string>${APP_NAME}</string>
+	<string>${APP_NAME_XML}</string>
 	<key>CFBundleExecutable</key>
 	<string>${EXT_NAME}</string>
 	<key>CFBundleIdentifier</key>
@@ -199,7 +208,7 @@ cat > "${STAGE_EXT}/Contents/Info.plist" <<EOF
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>AIUsageDataDirectoryRelativePath</key>
-	<string>${DATA_DIR_REL_CLEAN}</string>
+	<string>${DATA_DIR_REL_XML}</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>
