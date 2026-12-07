@@ -584,6 +584,28 @@ enum UsageLoader {
             ))
         }
 
+        // A zero total has no remaining percent, so the collector adds no window for it; show the amounts as they are.
+        for credit in credits where credit.state == "zero_total" {
+            guard let owner = credit.appliesTo, let used = credit.used, let total = credit.total,
+                  !windows.contains(where: { $0.name == owner }) else { continue }
+            let (resetStr, parsedDate) = formatWindowReset(
+                resetsAt: nil,
+                resetText: credit.resetText,
+                referenceDate: now,
+                now: now
+            )
+            if let d = parsedDate { resetDates.append(d) }
+            rows.append(QuotaRowModel(
+                id: "\(account.id)-credit-\(owner)",
+                label: owner,
+                percent: nil,
+                percentText: "\(formatNumericString(used)) / \(formatNumericString(total))",
+                resetText: resetStr,
+                barKind: .unknown,
+                subNote: nil
+            ))
+        }
+
         for credit in credits where credit.appliesTo == nil {
             if let note = formatCreditNote(credit) {
                 footerNotes.append("\(credit.name): \(note)")
