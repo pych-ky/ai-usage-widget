@@ -30,7 +30,7 @@ cp config.example.json config.json
 ./collector/install.sh
 ```
 
-By default, the installer copies the collector and `config.json` to `~/Library/Application Support/ai-usage-widget/`. On subsequent runs, it keeps the installed configuration unless you pass a file path. It registers a LaunchAgent that runs the collector every ten minutes starting on the hour. It skips the hours you set in `quiet_hours`.
+By default, the installer copies the collector and `config.json` to `~/Library/Application Support/ai-usage-widget/`. It registers a LaunchAgent that runs the collector every ten minutes starting on the hour. It skips the hours you set in `quiet_hours`.
 
 If you keep your configuration elsewhere, pass its path to the installer.
 
