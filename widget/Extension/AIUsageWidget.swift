@@ -3,14 +3,18 @@ import WidgetKit
 import SwiftUI
 
 struct UsageEntry: TimelineEntry {
+    static let loadingNotice = "AI利用枠を読み込み中…"
+
     let date: Date
     let snapshot: UsageSnapshot
 }
 
 struct UsageTimelineProvider: TimelineProvider {
-    // Provide the placeholder entry for the widget gallery.
+    // Return the placeholder immediately without reading saved usage.
     func placeholder(in context: Context) -> UsageEntry {
-        UsageEntry(date: Date(), snapshot: UsageLoader.load())
+        let now = Date()
+        let snapshot = UsageSnapshot(cards: [], nextSuggestedRefresh: now, notice: UsageEntry.loadingNotice)
+        return UsageEntry(date: now, snapshot: snapshot)
     }
 
     // Supply a preview of the current usage.
@@ -24,38 +28,30 @@ struct UsageTimelineProvider: TimelineProvider {
         completion(timeline(from: UsageLoader.defaultDataDirectory(), now: Date()))
     }
 
-    // Schedule entries for changes in quota freshness.
+    // Render only the current dashboard, regardless of how many quotas expire separately.
     func timeline(from directory: URL, now: Date) -> Timeline<UsageEntry> {
         var loader = UsageLoader(from: directory, now: now)
         let snapshot = loader.snapshot()
-        var entries = [UsageEntry(date: now, snapshot: snapshot)]
-        // WidgetKit can request the next timeline later than the suggested refresh date.
-        for expiry in loader.expirations.sorted() {
-            entries.append(UsageEntry(date: expiry, snapshot: loader.snapshot(at: expiry)))
-        }
-        return Timeline(entries: entries, policy: .after(snapshot.nextSuggestedRefresh))
+        let entry = UsageEntry(date: now, snapshot: snapshot)
+        // Request a fresh view at expiry even when the collector is paused.
+        let refresh = min(snapshot.nextSuggestedRefresh, loader.expirations.min() ?? .distantFuture)
+        return Timeline(entries: [entry], policy: .after(refresh))
     }
 }
 
 struct AIUsageWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.redactionReasons) private var redactionReasons
     let entry: UsageEntry
 
     private var cards: [AccountCardModel] { entry.snapshot.cards }
 
     var body: some View {
         Group {
-            if let notice = entry.snapshot.notice {
-                VStack(spacing: 8) {
-                    Image(systemName: "gauge.with.dots.needle.50percent")
-                        .font(.title2)
-                        .foregroundStyle(UsagePalette.teal)
-                    Text(notice)
-                        .font(.system(size: 13))
-                        .foregroundStyle(UsagePalette.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(12)
+            if redactionReasons.contains(.placeholder) {
+                noticeView(UsageEntry.loadingNotice).unredacted()
+            } else if let notice = entry.snapshot.notice {
+                noticeView(notice)
             } else {
                 switch family {
                 case .systemExtraLarge:
@@ -73,6 +69,20 @@ struct AIUsageWidgetView: View {
         }
         .preferredColorScheme(.dark)
         .containerBackground(UsagePalette.canvas, for: .widget)
+    }
+
+    // Show a loading message or notice in place of the account cards.
+    private func noticeView(_ notice: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "gauge.with.dots.needle.50percent")
+                .font(.title2)
+                .foregroundStyle(UsagePalette.teal)
+            Text(notice)
+                .font(.system(size: 13))
+                .foregroundStyle(UsagePalette.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(12)
     }
 
     // Display the widget title and update status.

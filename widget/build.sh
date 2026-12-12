@@ -60,6 +60,7 @@ matches_build() {
 # Replaces the installed app with the staged build and registers it unless SKIP_REGISTER=1.
 install_app() {
   local incoming="${APP_BUNDLE}.new" previous="${APP_BUNDLE}.old"
+  local previous_exec="${previous}/Contents/PlugIns/${EXT_NAME}.appex/Contents/MacOS/${EXT_NAME}" pid
   mkdir -p "${INSTALL_DIR}"
   rm -rf "${incoming}" "${previous}"
   # Copy into the install folder before touching the current app, so a failed copy keeps it installed and registered.
@@ -75,6 +76,12 @@ install_app() {
     mv "${APP_BUNDLE}" "${previous}"
   fi
   mv "${incoming}" "${APP_BUNDLE}"
+  # PlugInKit can keep a suspended extension alive after unregistering it.
+  if [[ "${SKIP_REGISTER}" != "1" && -x "${previous_exec}" ]]; then
+    while read -r pid; do
+      kill -TERM "${pid}" || true
+    done < <(lsof -nP -t -a -u "$(id -u)" -c "${EXT_NAME}" -d txt "${previous_exec}")
+  fi
   rm -rf "${previous}"
 
   if [[ "${SKIP_REGISTER}" != "1" ]]; then

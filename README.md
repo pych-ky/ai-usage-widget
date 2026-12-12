@@ -107,7 +107,7 @@ Set `quiet_hours` in `config.json` to pause scheduled collection. Use local hour
 
 See [config.example.json](config.example.json) for a 2 a.m. to 8 a.m. pause. To cross midnight, use `"start": 23, "end": 7`. Set `quiet_hours` to `null` to collect around the clock.
 
-During quiet hours, the widget can mark saved readings as stale without running the collector.
+During quiet hours, the widget can mark saved readings as stale without running the collector. The clock appears on the next widget refresh, which macOS may delay.
 
 After changing the schedule, run `./collector/install.sh` again to update the LaunchAgent. The widget reads the new settings without a rebuild.
 
