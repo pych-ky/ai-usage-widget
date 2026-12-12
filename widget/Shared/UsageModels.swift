@@ -129,6 +129,7 @@ struct QuotaRowModel: Identifiable, Equatable {
     let resetText: String
     let barKind: BarKind
     let subNote: String?
+    var timeLeft: String? = nil
 }
 
 struct AccountCardModel: Identifiable, Equatable {
@@ -141,22 +142,44 @@ struct AccountCardModel: Identifiable, Equatable {
     let footerNotes: [String]
     let errorMessage: String?
     var notice: String? = nil
+
+    var headline: QuotaRowModel? {
+        let current = rows.lazy.filter { $0.barKind == .normal || $0.barKind == .low }
+        return current.min { ($0.percent ?? 0) < ($1.percent ?? 0) }
+            ?? rows.first { $0.barKind == .stale } ?? rows.first
+    }
 }
 
 struct UsageSnapshot: Equatable {
-    let loadedAt: Date
-    let generatedAt: Date?
     let cards: [AccountCardModel]
     let nextSuggestedRefresh: Date
     // Shown alone in place of every card, e.g. when config.json enables no account.
     var notice: String? = nil
+    var updatedText: String = ""
 }
 
 // MARK: - Loader & Formatter
 
-enum UsageLoader {
+struct UsageLoader {
+    private var now: Date
+    private var nextRefresh: Date
+    private(set) var expirations: Set<Date> = []
+    private var quietHours: WidgetQuietHours?
+    private var accounts: [WidgetAccountConfig]?
+    private var usage: AIUsageFile?
+    private var accountsByID: [String: RawAccount] = [:]
+    private var notice: String?
+    private static let freshness: TimeInterval = 30 * 60
+    private let plain = ISO8601DateFormatter()
+    private let fractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private let dateTime = dateFormatter("M/d HH:mm")
+    private let time = dateFormatter("HH:mm")
+
     private static let defaultRelativePath = "Library/Application Support/ai-usage-widget"
-    static var displayTimeZone: TimeZone { .current }
 
     // App Sandbox redirects NSHomeDirectory() to the container; getpwuid returns the real user home.
     static func defaultDataDirectory() -> URL {
@@ -173,92 +196,73 @@ enum UsageLoader {
             .appendingPathComponent(relPath, isDirectory: true)
     }
 
+    // Use one batch and one set of formatters for the entire widget timeline.
+    init(from directory: URL, now: Date) {
+        self.now = now
+        nextRefresh = now.addingTimeInterval(10 * 60)
+        let decoder = JSONDecoder()
+        do {
+            let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+            let config = try decoder.decode(WidgetConfigFile.self, from: data)
+            quietHours = config.quietHours
+            accounts = config.accounts?.filter { $0.enabled != false }
+        } catch CocoaError.fileReadNoSuchFile {
+            // Without a config, show the accounts in the saved batch.
+        } catch {
+            notice = "config.json を読み込めません。設定を確認してください。"
+            return
+        }
+        if let scheduled = Self.nextCollectionRefreshDate(after: now, quietHours: quietHours) {
+            nextRefresh = max(scheduled, now.addingTimeInterval(60))
+        }
+        if let accounts {
+            if accounts.isEmpty {
+                notice = "表示するアカウントがありません"
+                return
+            }
+            guard Set(accounts.map(\.id)).count == accounts.count else {
+                notice = "設定のアカウント ID が重複しています"
+                return
+            }
+        }
+
+        do {
+            let data = try Data(contentsOf: directory.appendingPathComponent("ai-usage.json"))
+            let batch = try decoder.decode(AIUsageFile.self, from: data)
+            usage = batch
+            if accounts != nil {
+                accountsByID = Dictionary(batch.accounts.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            notice = "データがありません。アプリの「今すぐ更新」で取得できます。"
+        } catch {
+            notice = "ai-usage.json を読み込めません。"
+        }
+    }
+
     // Builds the widget snapshot from config.json and ai-usage.json, including the next refresh date.
     static func load(from directory: URL = defaultDataDirectory(), now: Date = Date()) -> UsageSnapshot {
-        let configURL = directory.appendingPathComponent("config.json")
-        let usageURL = directory.appendingPathComponent("ai-usage.json")
+        var loader = UsageLoader(from: directory, now: now)
+        return loader.snapshot()
+    }
 
-        let config = loadConfig(from: configURL)
-        let configAccounts = config?.accounts?.filter { $0.enabled != false }
+    // Render the loaded batch at a timeline date.
+    mutating func snapshot(at date: Date? = nil) -> UsageSnapshot {
+        if let date { now = date }
+        guard let usage else {
+            return UsageSnapshot(cards: [], nextSuggestedRefresh: nextRefresh, notice: notice)
+        }
         var cards: [AccountCardModel] = []
-        var generatedAt: Date? = nil
-        var refreshCandidates: [Date] = []
-
-        if let nextScheduled = nextCollectionRefreshDate(after: now, quietHours: config?.quietHours) {
-            refreshCandidates.append(nextScheduled)
-        } else {
-            refreshCandidates.append(now.addingTimeInterval(10 * 60))
-        }
-
-        var parsedUsage: AIUsageFile? = nil
-        var usageErrorCard: AccountCardModel? = nil
-        if let data = try? Data(contentsOf: usageURL) {
-            do {
-                let parsed = try JSONDecoder().decode(AIUsageFile.self, from: data)
-                parsedUsage = parsed
-                generatedAt = parsed.generatedAt.flatMap(parseISO8601)
-            } catch {
-                usageErrorCard = AccountCardModel(
-                    id: "ai-usage-error",
-                    title: "AI利用枠",
-                    shortTitle: "AI利用枠",
-                    plan: nil,
-                    timestampText: "未取得",
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "ai-usage.json の読み込みに失敗しました"
-                )
-            }
-        } else {
-            usageErrorCard = AccountCardModel(
-                id: "ai-usage-missing",
-                title: "AI利用枠",
-                shortTitle: "AI利用枠",
-                plan: nil,
-                timestampText: "未取得",
-                rows: [],
-                footerNotes: [],
-                errorMessage: "ai-usage.json が見つかりません"
-            )
-        }
-
-        var notice: String? = nil
-        if configAccounts?.isEmpty == true {
-            notice = "表示するアカウントがありません"
-        } else if let configured = configAccounts {
-            let accountsByID = Dictionary(
-                (parsedUsage?.accounts ?? []).map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            var addedErrorCard = false
-
-            for entry in configured {
-                let provider = normalizedProvider(entry.provider, id: entry.id)
-                let title = entry.label ?? entry.id
-                let shortTitle = entry.shortLabel ?? title
-
-                if let raw = accountsByID[entry.id] {
-                    let (card, resetDates) = buildAccountCard(
-                        raw,
-                        providerOverride: provider,
-                        titleOverride: entry.label,
-                        shortTitleOverride: entry.shortLabel,
-                        now: now
-                    )
-                    cards.append(card)
-                    for d in resetDates where d > now {
-                        refreshCandidates.append(d.addingTimeInterval(60))
-                    }
-                } else if let errCard = usageErrorCard {
-                    if !addedErrorCard {
-                        cards.append(errCard)
-                        addedErrorCard = true
-                    }
+        if let accounts {
+            for entry in accounts {
+                if let raw = accountsByID[entry.id], entry.provider == nil || raw.provider == nil || entry.provider == raw.provider {
+                    cards.append(buildAccountCard(raw, config: entry))
                 } else {
+                    let title = entry.label ?? entry.id
                     cards.append(AccountCardModel(
                         id: entry.id,
                         title: title,
-                        shortTitle: shortTitle,
+                        shortTitle: entry.shortLabel ?? title,
                         plan: nil,
                         timestampText: "未取得",
                         rows: [],
@@ -267,39 +271,31 @@ enum UsageLoader {
                     ))
                 }
             }
-        } else if let parsed = parsedUsage {
-            for account in parsed.accounts {
-                let (card, resetDates) = buildAccountCard(account, now: now)
-                cards.append(card)
-                for d in resetDates where d > now {
-                    refreshCandidates.append(d.addingTimeInterval(60))
-                }
+        } else {
+            for account in usage.accounts {
+                cards.append(buildAccountCard(account))
             }
-        } else if let errCard = usageErrorCard {
-            cards.append(errCard)
         }
 
-        let nextRefresh = refreshCandidates.min() ?? now.addingTimeInterval(15 * 60)
-        return UsageSnapshot(
-            loadedAt: now,
-            generatedAt: generatedAt,
-            cards: cards,
-            nextSuggestedRefresh: max(nextRefresh, now.addingTimeInterval(60)),
-            notice: notice
-        )
+        let updated = usage.generatedAt.flatMap(parseISO8601)
+        let paused = quietHours?.contains(hour: Calendar.current.component(.hour, from: now)) == true
+        let status = paused ? "定期収集は休止中" : updated.map { "\(dateTime.string(from: $0)) 更新" } ?? ""
+        return UsageSnapshot(cards: cards, nextSuggestedRefresh: nextRefresh,
+                             notice: cards.isEmpty ? "表示するアカウントがありません" : nil,
+                             updatedText: status)
     }
 
-    // Reads config.json; returns nil when it is missing or invalid.
-    private static func loadConfig(from url: URL) -> WidgetConfigFile? {
-        guard let data = try? Data(contentsOf: url) else {
-            return nil
+    // Schedule a refresh one minute after the earliest upcoming reset.
+    private mutating func recordReset(_ date: Date?) {
+        if let date, date > now {
+            nextRefresh = min(nextRefresh, date.addingTimeInterval(60))
         }
-        return try? JSONDecoder().decode(WidgetConfigFile.self, from: data)
     }
 
     // MARK: Card builders
 
-    private static func normalizedProvider(_ explicit: String?, id: String) -> String {
+    // Infer the provider from the account ID when the source omits it.
+    private func normalizedProvider(_ explicit: String?, id: String) -> String {
         if let explicit = explicit?.lowercased(), !explicit.isEmpty {
             return explicit
         }
@@ -312,275 +308,102 @@ enum UsageLoader {
     }
 
     // Builds one account's card, or an error card, by dispatching to the provider-specific builder.
-    private static func buildAccountCard(
+    private mutating func buildAccountCard(
         _ account: RawAccount,
-        providerOverride: String? = nil,
-        titleOverride: String? = nil,
-        shortTitleOverride: String? = nil,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
-        let title = titleOverride ?? account.label
-        let shortTitle = shortTitleOverride ?? account.shortLabel ?? title
+        config: WidgetAccountConfig? = nil
+    ) -> AccountCardModel {
+        let title = config?.label ?? account.label
         let fetchedDate = account.fetchedAt.flatMap(parseISO8601)
-        let timestampText = fetchedDate.map { "\(formatHeaderDate($0)) 取得" } ?? "未取得"
-
-        if account.status != "ok" {
-            let reason = account.error ?? account.status
-            return (
-                AccountCardModel(
-                    id: account.id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: account.plan,
-                    timestampText: timestampText,
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: "未取得（理由：\(reason)）"
-                ),
-                []
-            )
-        }
-
-        // The collector reports success with no windows or credits only when the config excludes every window.
-        if (account.windows ?? []).isEmpty && (account.credits ?? []).isEmpty {
-            return (
-                AccountCardModel(
-                    id: account.id,
-                    title: title,
-                    shortTitle: shortTitle,
-                    plan: account.plan,
-                    timestampText: timestampText,
-                    rows: [],
-                    footerNotes: [],
-                    errorMessage: nil,
-                    notice: "表示する枠はありません"
-                ),
-                []
-            )
-        }
-
-        switch normalizedProvider(providerOverride ?? account.provider, id: account.id) {
-        case "claude":
-            return buildClaudeCard(
-                account,
-                title: title,
-                shortTitle: shortTitle,
-                fetchedDate: fetchedDate,
-                timestampText: timestampText,
-                now: now
-            )
-        case "codex":
-            return buildCodexCard(
-                account,
-                title: title,
-                shortTitle: shortTitle,
-                timestampText: timestampText,
-                now: now
-            )
-        case "copilot":
-            return buildCopilotCard(
-                account,
-                title: title,
-                shortTitle: shortTitle,
-                timestampText: timestampText,
-                now: now
-            )
-        case "antigravity":
-            return buildAntigravityCard(
-                account,
-                title: title,
-                shortTitle: shortTitle,
-                timestampText: timestampText,
-                now: now
-            )
-        default:
-            return buildGenericCard(
-                account,
-                title: title,
-                shortTitle: shortTitle,
-                fetchedDate: fetchedDate,
-                timestampText: timestampText,
-                now: now
-            )
-        }
-    }
-
-    private static func buildClaudeCard(
-        _ account: RawAccount,
-        title: String,
-        shortTitle: String,
-        fetchedDate: Date?,
-        timestampText: String,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
-        var rows: [QuotaRowModel] = []
-        var resetDates: [Date] = []
-
-        for (index, win) in (account.windows ?? []).enumerated() {
-            let label = claudeWindowLabel(win.name)
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: win.resetsAt,
-                resetText: win.resetText,
-                referenceDate: fetchedDate ?? now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-            rows.append(makeRow(
-                id: "\(account.id)-\(index)-\(win.name)",
-                label: label,
-                percent: win.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: nil
-            ))
-        }
-
-        if rows.isEmpty {
-            rows.append(unknownRow(id: "\(account.id)-empty", label: "利用枠"))
-        }
-
-        return (
-            AccountCardModel(
-                id: account.id,
-                title: title,
-                shortTitle: shortTitle,
-                plan: account.plan,
-                timestampText: timestampText,
-                rows: rows,
-                footerNotes: [],
-                errorMessage: nil
-            ),
-            resetDates
-        )
-    }
-
-    // Builds the Codex card: short windows first, then the weekly window and longer windows.
-    private static func buildCodexCard(
-        _ account: RawAccount,
-        title: String,
-        shortTitle: String,
-        timestampText: String,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
-        let windows = account.windows ?? []
-        var rows: [QuotaRowModel] = []
-        var resetDates: [Date] = []
-
-        let shortWindows = windows.filter { win in
-            if let mins = win.durationMins {
-                return mins > 0 && mins < 10080
-            }
-            return win.name == "primary" || win.name.hasSuffix("/primary")
-        }
-        let longWindows = windows.filter { ($0.durationMins ?? 0) > 10080 }
-        let weeklyWindow = windows.first { $0.durationMins == 10080 }
-            ?? windows.first { $0.durationMins == nil && ($0.name == "secondary" || $0.name.hasSuffix("/secondary")) }
-
-        for (index, win) in shortWindows.enumerated() {
-            let label = codexDurationLabel(win.durationMins) ?? "5時間枠"
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: win.resetsAt,
-                resetText: win.resetText,
-                referenceDate: now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-            rows.append(makeRow(
-                id: "\(account.id)-short-\(index)",
-                label: label,
-                percent: win.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: nil
-            ))
-        }
-
-        if let weekly = weeklyWindow {
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: weekly.resetsAt,
-                resetText: weekly.resetText,
-                referenceDate: now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-            rows.append(makeRow(
-                id: "\(account.id)-weekly",
-                label: "週次枠",
-                percent: weekly.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: nil
-            ))
-        } else {
-            rows.append(unknownRow(id: "\(account.id)-weekly-missing", label: "週次枠"))
-        }
-
-        for (index, win) in longWindows.enumerated() {
-            let label = codexDurationLabel(win.durationMins) ?? win.name
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: win.resetsAt,
-                resetText: win.resetText,
-                referenceDate: now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-            rows.append(makeRow(
-                id: "\(account.id)-long-\(index)",
-                label: label,
-                percent: win.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: nil
-            ))
-        }
-
-        return (
-            AccountCardModel(
-                id: account.id,
-                title: title,
-                shortTitle: shortTitle,
-                plan: account.plan,
-                timestampText: timestampText,
-                rows: rows,
-                footerNotes: [],
-                errorMessage: nil
-            ),
-            resetDates
-        )
-    }
-
-    private static func buildCopilotCard(
-        _ account: RawAccount,
-        title: String,
-        shortTitle: String,
-        timestampText: String,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
         let windows = account.windows ?? []
         let credits = account.credits ?? []
         var rows: [QuotaRowModel] = []
-        var resetDates: [Date] = []
+        var footerNotes: [String] = []
+        var errorMessage: String?
+        var notice: String?
+
+        if account.status != "ok" {
+            errorMessage = errorDescription(account.error ?? account.status)
+        } else if windows.isEmpty && credits.isEmpty {
+            // The collector reports success with no windows or credits only when the config excludes every window.
+            notice = "表示する枠はありません"
+        } else {
+            let provider = normalizedProvider(config?.provider ?? account.provider, id: account.id)
+            switch provider {
+            case "codex":
+                rows = codexRows(account.id, windows: windows, fetched: fetchedDate)
+            case "copilot":
+                (rows, footerNotes) = copilotRows(account.id, windows: windows, credits: credits, fetched: fetchedDate)
+            case "antigravity":
+                rows = antigravityRows(account.id, windows: windows, fetched: fetchedDate)
+            default:
+                for (index, win) in windows.enumerated() {
+                    rows.append(makeRow(
+                        win,
+                        id: "\(account.id)-\(index)-\(win.name)",
+                        label: provider == "claude" ? claudeWindowLabel(win.name) : win.name,
+                        fetched: fetchedDate
+                    ))
+                }
+                if provider == "claude" && rows.isEmpty {
+                    rows.append(unknownRow(id: "\(account.id)-empty", label: "利用枠"))
+                }
+            }
+        }
+
+        return AccountCardModel(
+            id: account.id,
+            title: title,
+            shortTitle: config?.shortLabel ?? account.shortLabel ?? title,
+            plan: account.plan,
+            timestampText: fetchedDate.map { "\(dateTime.string(from: $0)) 取得" } ?? "未取得",
+            rows: rows,
+            footerNotes: footerNotes,
+            errorMessage: errorMessage,
+            notice: notice
+        )
+    }
+
+    // Multiple Codex limits can share a duration, including the weekly window.
+    private mutating func codexRows(_ id: String, windows: [RawWindow], fetched: Date?) -> [QuotaRowModel] {
+        let groups = Dictionary(grouping: windows.enumerated()) { _, window in
+            window.durationMins ?? (window.name.split(separator: "/").last == "secondary" ? 10080 : 300)
+        }
+        var rows: [QuotaRowModel] = []
+        for minutes in Set(groups.keys).union([10080]).sorted() {
+            guard let group = groups[minutes] else {
+                rows.append(unknownRow(id: "\(id)-weekly-missing", label: "週次枠"))
+                continue
+            }
+            for (index, window) in group {
+                var label = codexDurationLabel(minutes)
+                if group.count > 1 {
+                    let limit = window.name.split(separator: "/").dropLast().joined(separator: "/")
+                    label = "\(limit.isEmpty ? window.name : limit) \(label)"
+                }
+                rows.append(makeRow(window, id: "\(id)-\(index)", label: label, fetched: fetched))
+            }
+        }
+        return rows
+    }
+
+    // Matches Copilot credits to their windows and keeps standalone notes in the footer.
+    private mutating func copilotRows(
+        _ id: String,
+        windows: [RawWindow],
+        credits: [RawCredit],
+        fetched: Date?
+    ) -> ([QuotaRowModel], [String]) {
+        var rows: [QuotaRowModel] = []
         var footerNotes: [String] = []
 
         for (index, win) in windows.enumerated() {
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: win.resetsAt,
-                resetText: win.resetText,
-                referenceDate: now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-
             let matchingCredit = credits.first { $0.appliesTo == win.name }
-            let subNote = matchingCredit.flatMap(formatCreditNote)
-
             rows.append(makeRow(
-                id: "\(account.id)-\(index)-\(win.name)",
+                win,
+                id: "\(id)-\(index)-\(win.name)",
                 label: win.name,
-                percent: win.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: subNote
+                fetched: fetched,
+                subNote: matchingCredit.flatMap(formatCreditNote)
             ))
         }
 
@@ -588,21 +411,16 @@ enum UsageLoader {
         for credit in credits where credit.state == "zero_total" {
             guard let owner = credit.appliesTo, let used = credit.used, let total = credit.total,
                   !windows.contains(where: { $0.name == owner }) else { continue }
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: nil,
-                resetText: credit.resetText,
-                referenceDate: now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
+            let reset = windowReset(resetsAt: nil, resetText: credit.resetText, fetched: fetched)
             rows.append(QuotaRowModel(
-                id: "\(account.id)-credit-\(owner)",
+                id: "\(id)-credit-\(owner)",
                 label: owner,
                 percent: nil,
                 percentText: "\(formatNumericString(used)) / \(formatNumericString(total))",
-                resetText: resetStr,
-                barKind: .unknown,
-                subNote: nil
+                resetText: reset.text,
+                barKind: readingKind(.unknown, fetched: fetched, reset: reset.date),
+                subNote: nil,
+                timeLeft: reset.date.flatMap(timeUntilReset)
             ))
         }
 
@@ -613,75 +431,19 @@ enum UsageLoader {
         }
 
         if rows.isEmpty {
-            rows.append(unknownRow(id: "\(account.id)-empty", label: "Plan"))
+            rows.append(unknownRow(id: "\(id)-empty", label: "Plan"))
         }
 
-        return (
-            AccountCardModel(
-                id: account.id,
-                title: title,
-                shortTitle: shortTitle,
-                plan: account.plan,
-                timestampText: timestampText,
-                rows: rows,
-                footerNotes: footerNotes,
-                errorMessage: nil
-            ),
-            resetDates
-        )
+        return (rows, footerNotes)
     }
 
-    private static func buildGenericCard(
-        _ account: RawAccount,
-        title: String,
-        shortTitle: String,
-        fetchedDate: Date?,
-        timestampText: String,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
-        var rows: [QuotaRowModel] = []
-        var resetDates: [Date] = []
-        for (index, win) in (account.windows ?? []).enumerated() {
-            let (resetStr, parsedDate) = formatWindowReset(
-                resetsAt: win.resetsAt,
-                resetText: win.resetText,
-                referenceDate: fetchedDate ?? now,
-                now: now
-            )
-            if let d = parsedDate { resetDates.append(d) }
-            rows.append(makeRow(
-                id: "\(account.id)-\(index)-\(win.name)",
-                label: win.name,
-                percent: win.remainingPercent,
-                resetText: resetStr,
-                isStale: false,
-                subNote: nil
-            ))
-        }
-        return (
-            AccountCardModel(
-                id: account.id,
-                title: title,
-                shortTitle: shortTitle,
-                plan: account.plan,
-                timestampText: timestampText,
-                rows: rows,
-                footerNotes: [],
-                errorMessage: nil
-            ),
-            resetDates
-        )
-    }
-
-    // Builds the Antigravity card from its per-model quota buckets.
-    private static func buildAntigravityCard(
-        _ account: RawAccount,
-        title: String,
-        shortTitle: String,
-        timestampText: String,
-        now: Date
-    ) -> (AccountCardModel, [Date]) {
-        let windows = (account.windows ?? []).sorted { lhs, rhs in
+    // Builds the Antigravity rows from per-model quota buckets.
+    private mutating func antigravityRows(
+        _ id: String,
+        windows: [RawWindow],
+        fetched: Date?
+    ) -> [QuotaRowModel] {
+        let windows = windows.sorted { lhs, rhs in
             let order = ["gemini-5h", "gemini-weekly"]
             let li = order.firstIndex(of: lhs.name) ?? Int.max
             let ri = order.firstIndex(of: rhs.name) ?? Int.max
@@ -690,7 +452,6 @@ enum UsageLoader {
         }
 
         var rows: [QuotaRowModel] = []
-        var resetDates: [Date] = []
 
         for win in windows {
             let label: String
@@ -703,124 +464,96 @@ enum UsageLoader {
                 label = win.name
             }
 
-            if win.disabled == true {
-                rows.append(QuotaRowModel(
-                    id: "\(account.id)-\(win.name)",
-                    label: label,
-                    percent: nil,
-                    percentText: "無効",
-                    resetText: "",
-                    barKind: .unknown,
-                    subNote: nil
-                ))
-                continue
-            }
-
-            let resetDate = win.resetsAt.flatMap(parseISO8601)
-            if let rd = resetDate { resetDates.append(rd) }
-            let resetPassed = resetDate.map { now > $0 } ?? false
-            let resetText: String
-            if let rd = resetDate {
-                resetText = resetPassed
-                    ? "\(formatResetDateTime(rd, now: now, preferToday: false)) にリセット済み"
-                    : "リセット \(formatResetDateTime(rd, now: now, preferToday: true))"
-            } else {
-                resetText = "リセット 未取得"
-            }
-
-            if let pct = win.remainingPercent {
-                let clamped = min(max(pct, 0.0), 100.0)
-                let barKind: BarKind = resetPassed ? .stale : (clamped < 50.0 ? .low : .normal)
-                rows.append(QuotaRowModel(
-                    id: "\(account.id)-\(win.name)",
-                    label: label,
-                    percent: clamped,
-                    percentText: formatPercent(clamped, allowDecimal: true),
-                    resetText: resetText,
-                    barKind: barKind,
-                    subNote: resetPassed ? "取得後にリセット時刻を過ぎたため、現在値は不明です。" : nil
-                ))
-            } else if let amount = win.remainingAmount {
-                rows.append(QuotaRowModel(
-                    id: "\(account.id)-\(win.name)",
-                    label: label,
-                    percent: nil,
-                    percentText: "\(formatNumber(amount))（単位未提示）",
-                    resetText: resetText,
-                    barKind: .unknown,
-                    subNote: nil
-                ))
-            } else {
-                rows.append(unknownRow(id: "\(account.id)-\(win.name)", label: label))
-            }
+            rows.append(makeRow(win, id: "\(id)-\(win.name)", label: label, fetched: fetched, allowDecimal: true))
         }
 
         if rows.isEmpty {
-            rows.append(unknownRow(id: "\(account.id)-empty", label: "利用枠"))
+            rows.append(unknownRow(id: "\(id)-empty", label: "利用枠"))
         }
 
-        return (
-            AccountCardModel(
-                id: account.id,
-                title: title,
-                shortTitle: shortTitle,
-                plan: account.plan,
-                timestampText: timestampText,
-                rows: rows,
-                footerNotes: [],
-                errorMessage: nil
-            ),
-            resetDates
-        )
+        return rows
     }
 
     // MARK: Formatting helpers
 
-    private static func makeRow(
+    // A batch can include older readings from Orca. Use each account's own observation time.
+    private mutating func readingKind(_ current: BarKind, fetched: Date?, reset: Date?) -> BarKind {
+        let expires = min(fetched?.addingTimeInterval(Self.freshness) ?? now, reset ?? .distantFuture)
+        guard expires > now else { return .stale }
+        expirations.insert(expires)
+        return current
+    }
+
+    // Convert a usage window into a display row.
+    private mutating func makeRow(
+        _ window: RawWindow,
         id: String,
         label: String,
-        percent: Double?,
-        resetText: String,
-        isStale: Bool,
-        subNote: String?
+        fetched: Date?,
+        allowDecimal: Bool = false,
+        subNote: String? = nil
     ) -> QuotaRowModel {
-        guard let rawPct = percent else {
-            return QuotaRowModel(
-                id: id,
-                label: label,
-                percent: nil,
-                percentText: "未取得",
-                resetText: resetText,
-                barKind: .unknown,
-                subNote: subNote
-            )
+        if window.disabled == true {
+            return QuotaRowModel(id: id, label: label, percent: nil, percentText: "無効",
+                                 resetText: "", barKind: .unknown, subNote: nil)
         }
-        let clamped = min(max(rawPct, 0.0), 100.0)
-        let kind: BarKind = isStale ? .stale : (clamped < 50.0 ? .low : .normal)
+        let reset = windowReset(resetsAt: window.resetsAt, resetText: window.resetText, fetched: fetched)
+        let percent = window.remainingPercent.map { min(max($0, 0), 100) }
+        let text: String
+        let kind: BarKind
+        if let percent {
+            text = formatPercent(percent, allowDecimal: allowDecimal)
+            kind = readingKind(percent < 50 ? .low : .normal, fetched: fetched, reset: reset.date)
+        } else if let amount = window.remainingAmount {
+            text = formatNumber(amount)
+            kind = readingKind(.unknown, fetched: fetched, reset: reset.date)
+        } else {
+            text = "未取得"
+            kind = .unknown
+        }
         return QuotaRowModel(
-            id: id,
-            label: label,
-            percent: clamped,
-            percentText: formatPercent(clamped, allowDecimal: false),
-            resetText: resetText,
-            barKind: kind,
-            subNote: subNote
+            id: id, label: label, percent: percent, percentText: text,
+            resetText: reset.text, barKind: kind,
+            subNote: window.remainingAmount != nil && percent == nil ? "単位未提示" : subNote,
+            timeLeft: reset.date.flatMap(timeUntilReset)
         )
     }
 
-    private static func unknownRow(id: String, label: String) -> QuotaRowModel {
+    // Translate a collection error for the dashboard.
+    private func errorDescription(_ error: String) -> String {
+        switch error {
+        case "cli_missing": return "コマンドが見つかりません"
+        case "timeout": return "取得がタイムアウトしました"
+        case "io_error", "rpc_error": return "コマンドとの通信に失敗しました"
+        case "claude_not_ready", "copilot_not_ready": return "コマンドの起動を確認できませんでした"
+        case "orca_error": return "Orca から利用枠を取得できませんでした"
+        case "orca_unavailable": return "Orca を起動してください"
+        case "orca_access_denied": return "Orca へのアクセスが拒否されました"
+        case "orca_account_ambiguous": return "Orca のアカウント ID を指定してください"
+        case "account_not_found": return "Orca のアカウント設定を確認してください"
+        case "copilot_repo_unavailable", "copilot_repo_trust_unconfirmed": return "Copilot の信頼済みフォルダを確認してください"
+        case "claude_trust_confirmation_required": return "Claude Code でフォルダの確認が必要です"
+        case "parse_failed", "claude_usage_unconfirmed", "copilot_usage_unconfirmed",
+             "rate_limits_unavailable", "antigravity_quota_unconfirmed": return "利用枠を読み取れませんでした"
+        default: return "取得失敗（\(error)）"
+        }
+    }
+
+    // Represent a quota whose value is unavailable.
+    private func unknownRow(id: String, label: String) -> QuotaRowModel {
         QuotaRowModel(
             id: id,
             label: label,
             percent: nil,
             percentText: "未取得",
-            resetText: "リセット 未取得",
+            resetText: "未取得",
             barKind: .unknown,
             subNote: nil
         )
     }
 
-    private static func claudeWindowLabel(_ raw: String) -> String {
+    // Shorten a Claude quota name for display.
+    private func claudeWindowLabel(_ raw: String) -> String {
         switch raw {
         case "Current session":
             return "5時間枠"
@@ -835,15 +568,16 @@ enum UsageLoader {
         }
     }
 
-    private static func codexDurationLabel(_ mins: Int?) -> String? {
-        guard let mins else { return nil }
+    // Label a Codex quota by its duration.
+    private func codexDurationLabel(_ mins: Int) -> String {
         if mins == 10080 { return "週次枠" }
         if mins % 1440 == 0 && mins >= 1440 { return "\(mins / 1440)日枠" }
         if mins % 60 == 0 && mins >= 60 { return "\(mins / 60)時間枠" }
         return "\(mins)分枠"
     }
 
-    private static func formatCreditNote(_ credit: RawCredit) -> String? {
+    // Format the credit balance and unit for a card.
+    private func formatCreditNote(_ credit: RawCredit) -> String? {
         if credit.state == "zero_total" {
             return "枠なし"
         }
@@ -863,12 +597,14 @@ enum UsageLoader {
         return nil
     }
 
-    private static func formatNumericString(_ str: String) -> String {
+    // Format a numeric value supplied as text.
+    private func formatNumericString(_ str: String) -> String {
         guard let val = Double(str) else { return str }
         return formatNumber(val)
     }
 
-    private static func formatNumber(_ value: Double) -> String {
+    // Format a quota amount for display.
+    private func formatNumber(_ value: Double) -> String {
         let nf = NumberFormatter()
         nf.numberStyle = .decimal
         nf.locale = Locale(identifier: "en_US")
@@ -877,59 +613,75 @@ enum UsageLoader {
         return nf.string(from: NSNumber(value: value)) ?? String(value)
     }
 
-    private static func formatPercent(_ value: Double, allowDecimal: Bool) -> String {
-        if !allowDecimal || abs(value - value.rounded()) < 0.05 {
-            return "\(Int(value.rounded()))%"
-        }
-        return String(format: "%.1f%%", value)
+    // Format remaining quota with the requested precision.
+    private func formatPercent(_ value: Double, allowDecimal: Bool) -> String {
+        let rounded = allowDecimal ? (value * 10).rounded() / 10 : value.rounded()
+        if rounded == 0 && value > 0 { return "<1%" }
+        if rounded == 50 && value < 50 { return "<50%" }
+        if rounded == 100 && value < 100 { return ">99%" }
+        return rounded == rounded.rounded() ? "\(Int(rounded))%" : String(format: "%.1f%%", rounded)
     }
 
-    private static func formatWindowReset(
+    // Calculate the remaining time before a reset.
+    private func timeUntilReset(_ date: Date) -> String? {
+        let minutes = Int(ceil(date.timeIntervalSince(now) / 60))
+        guard minutes > 0 else { return nil }
+        let hours = minutes / 60
+        if hours >= 24 {
+            return "\(hours / 24)日" + (hours % 24 == 0 ? "" : "\(hours % 24)時間")
+        }
+        if hours == 0 { return "\(minutes)分" }
+        return "\(hours)時間" + (minutes % 60 == 0 ? "" : "\(minutes % 60)分")
+    }
+
+    // Resolve a window's reset time and update the refresh schedule.
+    private mutating func windowReset(
         resetsAt: String?,
         resetText: String?,
-        referenceDate: Date,
-        now: Date
-    ) -> (String, Date?) {
-        if let iso = resetsAt, let date = parseISO8601(iso) {
-            return ("リセット \(formatResetDateTime(date, now: now, preferToday: true))", date)
+        fetched: Date?
+    ) -> (text: String, date: Date?) {
+        let date = resetsAt.flatMap(parseISO8601)
+            ?? resetText.flatMap { parseClaudeResetText($0, referenceDate: fetched ?? now) }
+        if let date {
+            recordReset(date)
+            let label = date <= now ? "\(dateTime.string(from: date)) 済" : formatResetDateTime(date)
+            return (label, date)
         }
-        if let text = resetText, !text.isEmpty {
-            if let date = parseClaudeResetText(text, referenceDate: referenceDate) {
-                return ("リセット \(formatResetDateTime(date, now: now, preferToday: true))", date)
-            }
-            return (text, nil)
+        guard let resetText, !resetText.isEmpty else { return ("未取得", nil) }
+        let parts = resetText.lowercased().split(separator: " ")
+        if parts.count == 4, parts[0] == "resets", parts[1] == "in", let days = Int(parts[2]),
+           parts[3] == "day" || parts[3] == "days" {
+            return ("約\(days)日後", nil)
         }
-        return ("リセット 未取得", nil)
+        return (resetText, nil)
     }
 
-    private static func formatHeaderDate(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = displayTimeZone
-        df.dateFormat = "M/d HH:mm"
-        return df.string(from: date)
+    // Reuse the two local display formats throughout a single snapshot.
+    private static func dateFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = format
+        return formatter
     }
 
-    private static func formatResetDateTime(_ date: Date, now: Date, preferToday: Bool) -> String {
+    // Use a shorter time label for resets on the same local day.
+    private func formatResetDateTime(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = displayTimeZone
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = displayTimeZone
-        if preferToday && cal.isDate(date, inSameDayAs: now) {
-            df.dateFormat = "HH:mm"
-            return "今日 \(df.string(from: date))"
+        cal.timeZone = .current
+        if cal.isDate(date, inSameDayAs: now) {
+            return "今日 \(time.string(from: date))"
         }
-        df.dateFormat = "M/d HH:mm"
-        return df.string(from: date)
+        return dateTime.string(from: date)
     }
 
-    private static func parseClaudeResetText(_ raw: String, referenceDate: Date) -> Date? {
+    // Interpret a Claude reset label relative to the collection date.
+    private func parseClaudeResetText(_ raw: String, referenceDate: Date) -> Date? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("Resets ") {
             cleaned = String(cleaned.dropFirst("Resets ".count))
         }
-        var tz = displayTimeZone
+        var tz = TimeZone.current
         if let open = cleaned.lastIndex(of: "("), let close = cleaned.lastIndex(of: ")"), open < close {
             let tzName = String(cleaned[cleaned.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
             if let parsedTZ = TimeZone(identifier: tzName) {
@@ -983,7 +735,8 @@ enum UsageLoader {
         return nil
     }
 
-    private static func parse12HourTime(_ token: String) -> (Int, Int)? {
+    // Parse a clock time with a meridiem marker.
+    private func parse12HourTime(_ token: String) -> (Int, Int)? {
         let lower = token.lowercased()
         let isPM: Bool
         let core: String
@@ -1014,7 +767,8 @@ enum UsageLoader {
         return (hour24, m)
     }
 
-    private static func englishMonth(_ token: String) -> Int? {
+    // Resolve an English month label to a calendar month.
+    private func englishMonth(_ token: String) -> Int? {
         switch token.lowercased().prefix(3) {
         case "jan": return 1
         case "feb": return 2
@@ -1032,23 +786,17 @@ enum UsageLoader {
         }
     }
 
-    static func parseISO8601(_ str: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: str) { return d }
-
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: str)
+    // Accept both whole and fractional seconds in stored timestamps.
+    private func parseISO8601(_ str: String) -> Date? {
+        fractional.date(from: str) ?? plain.date(from: str)
     }
 
     // Matches collector schedule (:00, :10, :20, :30, :40, :50, skipping config.quiet_hours); refresh 1 minute later.
     private static func nextCollectionRefreshDate(after now: Date, quietHours: WidgetQuietHours?) -> Date? {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = displayTimeZone
+        cal.timeZone = .current
         let base = cal.dateComponents([.year, .month, .day, .hour], from: now)
         let minuteSlots = [1, 11, 21, 31, 41, 51]
-        var candidates: [Date] = []
         for hourOffset in 0...48 {
             for m in minuteSlots {
                 var c = base
@@ -1059,11 +807,11 @@ enum UsageLoader {
                    shifted > now {
                     let hour = cal.component(.hour, from: shifted)
                     if quietHours?.contains(hour: hour) != true {
-                        candidates.append(shifted)
+                        return shifted
                     }
                 }
             }
         }
-        return candidates.min()
+        return nil
     }
 }
