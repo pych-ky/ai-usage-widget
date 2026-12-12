@@ -1,73 +1,77 @@
 # ai-usage-widget
 
-macOS のデスクトップウィジェット（WidgetKit）で、AI CLI ツールの利用枠残量とリセット時刻を一覧表示するツールです。
-
-対応している公式 CLI は次の 4 種類です。
+This macOS desktop widget shows how much of each usage quota you have left and when it resets. It uses WidgetKit and a Python script that collects usage data from four official AI command-line tools.
 
 - Claude Code (`claude`)
 - Codex (`codex`)
 - GitHub Copilot CLI (`copilot`)
 - Antigravity CLI (`agy`)
 
-## 前提環境
+## Requirements
 
-- macOS 14 以降
+- macOS 14 or later
 - Xcode Command Line Tools (`swiftc`, `codesign`)
 - Python 3
-- 表示したい各公式 CLI がインストール済みかつログイン済みであること
+- Each CLI you want to monitor, installed and signed in
 
-## セットアップ
+## Setup
 
-### 1. 設定ファイルを作成する
+### 1. Create the configuration file
 
-`config.example.json` を `config.json` にコピーし、表示名や利用するアカウントを編集します。`config.json` は `.gitignore` の対象のため、個別のアカウント名やコマンド名は Git に含めずに管理できます。
+Copy [config.example.json](config.example.json) to `config.json`, then edit the account list and display names. Git ignores `config.json` so you can keep personal account and command names local.
 
 ```sh
 cp config.example.json config.json
 ```
 
-### 2. 収集スクリプトと定期実行を配置する
+### 2. Install the collector and schedule updates
 
 ```sh
 ./collector/install.sh
 ```
 
-既定では `~/Library/Application Support/ai-usage-widget/` に収集スクリプトと `config.json` を配置し、毎時 00・10・20・30・40・50 分に実行する LaunchAgent を登録します（`config.json` の `quiet_hours` で指定した時間帯は停止）。別の場所で管理している設定ファイルを適用する場合は、パスを引数に渡します。
+By default, the installer copies the collector and `config.json` to `~/Library/Application Support/ai-usage-widget/`. On subsequent runs, it keeps the installed configuration unless you pass a file path. It registers a LaunchAgent that runs the collector every ten minutes starting on the hour. It skips the hours you set in `quiet_hours`.
+
+If you keep your configuration elsewhere, pass its path to the installer.
 
 ```sh
 ./collector/install.sh /path/to/your/config.json
 ```
 
-初回データをすぐ取得する場合は次を実行します。
+To collect usage data immediately, run the collector once.
 
 ```sh
 python3 "$HOME/Library/Application Support/ai-usage-widget/collect.py"
 ```
 
-### 3. ウィジェットをビルドして登録する
+### 3. Build and register the widget
 
 ```sh
 ./widget/build.sh
 ```
 
-ビルド後、macOS のデスクトップを右クリックして「ウィジェットを編集」を開き、「AI利用枠」から中・大・特大のいずれかを追加します。
+Right-click the macOS desktop and choose **Edit Widgets**. Under **AI Usage**, look for **AI利用枠** (AI usage limits). The small widget shows the lowest current percentage for each account. Medium adds the quota name and reset time. With one account, medium can show all quotas. Large and extra large show individual quotas when space allows.
 
-## カスタマイズ
+Click the widget or open **AI Usage** to see all quotas and the time until each known reset. Use the filters to find accounts below 50% or accounts with stale or failed readings. A clock marks a previous reading once its reset time has passed or the reading is at least 30 minutes old.
 
-### 表示名・並び順・対象の変更
+Choose **今すぐ更新** or press **⌘R** to run the installed collector, even during quiet hours. Opening the app alone reads the saved data.
 
-`config.json` の `accounts` 配列の順番がそのままウィジェットの表示順です。使わないツールは `"enabled": false` にするか配列から削除します。セットアップ後に設定を変更する場合は `~/Library/Application Support/ai-usage-widget/config.json` を編集します。
+## Customization
 
-- `label`: 大・特大ウィジェットの見出しに使う表示名
-- `short_label`: 中ウィジェットの短縮表示名
+### Choose accounts, labels, and display order
 
-### 複数の Codex アカウントを並べる
+After setup, edit `~/Library/Application Support/ai-usage-widget/config.json`. The widget lists accounts in the order they appear in the `accounts` array. To hide an account, set `"enabled": false` or remove its entry.
 
-`provider` を `"codex"` にした項目を複数追加すると、任意のラベルとプロファイルで並べて表示できます。
+- `label` sets the heading on large and extra-large widgets.
+- `short_label` sets the shorter name for account summaries.
 
-- `codex_home`: アカウント別の `CODEX_HOME` ディレクトリを指定します（例: `"~/.codex-work"`）。
-- `command` / `use_login_shell`: シェルの関数や別コマンドで切り替えている場合は、`command` にコマンド名、`use_login_shell` に `true` を指定します。
-- `exclude_limit_ids`: 表示から除外したい limit ID の部分一致文字列を配列で指定します（例: `["individualLimit"]`）。
+### Display multiple Codex accounts
+
+Add one entry per account with `"provider": "codex"`. Give each entry a unique `id` and choose its labels and profile.
+
+- Set `codex_home` to the account's `CODEX_HOME` directory, such as `"~/.codex-work"`.
+- If you switch accounts with a shell function or a different command, set `command` to its name and `use_login_shell` to `true`.
+- To hide specific limits, add substrings of their IDs to `exclude_limit_ids`, for example `["individualLimit"]`.
 
 ```json
 {
@@ -83,32 +87,33 @@ python3 "$HOME/Library/Application Support/ai-usage-widget/collect.py"
 }
 ```
 
-### GitHub Copilot の作業ディレクトリ指定
+### Set the GitHub Copilot working directory
 
-未指定（`null`）のときは `~/.copilot/config.json` の `trustedFolders` から最初に存在するディレクトリを使います。特定のディレクトリを固定したい場合は `copilot_workdir` にパスを指定します。
+When `copilot_workdir` is `null`, the collector uses the first existing directory in `trustedFolders` in `~/.copilot/config.json`. To use a specific directory, set `copilot_workdir` to a trusted folder or one of its subdirectories.
 
-### Antigravity CLI の除外バケット指定
+### Exclude Antigravity quotas
 
-特定のモデル枠を表示・保存対象から除きたい場合は、`antigravity` 項目の `exclude_bucket_prefixes` に前方一致の接頭辞を配列で指定します（例: `["3p-"]`）。
+To keep specific model quotas out of both the widget and the saved data, set `exclude_bucket_prefixes` in the `antigravity` entry to an array of bucket ID prefixes, such as `["3p-"]`.
 
-### Orca で管理する Antigravity アカウントの指定
+### Use an Antigravity account managed by Orca
 
-Orca に登録した Antigravity アカウントの利用枠を表示する場合は、`antigravity` 項目の `orca_account` にアカウント ID かメールアドレスを指定します。指定すると収集スクリプトは `agy` を起動せず、起動中の Orca から利用枠を読み取ります。Orca 側の利用枠が古い場合は、Orca が再取得を試みます。アカウント ID は `orca account list --agent antigravity` で確認できます。
+Set `orca_account` in the `antigravity` entry to the account ID or email address. To find the ID, run `orca account list --agent antigravity`.
 
-### 収集を停止する時間帯の指定
+Keep Orca running. The collector reads the quota from Orca without launching `agy`. If the data is stale, Orca tries to refresh it.
 
-`config.json` の `quiet_hours` に開始時（`start`: 0〜23）と終了時（`end`: 0〜24）を指定すると、その時間帯は定期収集を停止し、ウィジェットは利用枠のリセット直後にだけ表示を更新します。日をまたぐ指定（例: `23`〜`7`）にも対応し、`null` にすると24時間実行します。`0`〜`24` のように24時間すべてを止める指定はできません。変更後は `./collector/install.sh` を再実行して LaunchAgent へ反映します。ウィジェット側は再ビルドなしで新しい設定を読み込みます。
+### Pause collection during quiet hours
 
-```json
-"quiet_hours": {
-  "start": 2,
-  "end": 8
-}
-```
+Set `quiet_hours` in `config.json` to pause scheduled collection. Use local hours from 0 to 23 for `start` and 0 to 24 for `end`. The installer rejects a full-day pause from 0 to 24.
 
-### 保存先や Bundle ID を変える
+See [config.example.json](config.example.json) for a 2 a.m. to 8 a.m. pause. To cross midnight, use `"start": 23, "end": 7`. Set `quiet_hours` to `null` to collect around the clock.
 
-環境変数でデータ保存先やアプリ識別子を変更できます。ウィジェットのサンドボックス権限も `DATA_DIR_REL` に合わせて自動生成されます。
+During quiet hours, the widget can mark saved readings as stale without running the collector.
+
+After changing the schedule, run `./collector/install.sh` again to update the LaunchAgent. The widget reads the new settings without a rebuild.
+
+### Change the data directory or bundle ID
+
+Use environment variables to customize the data directory and identifiers. Set `DATA_DIR_REL` to the same directory as `AI_USAGE_DATA_DIR`, relative to your home directory. The build script uses it to generate the widget's sandbox permissions.
 
 ```sh
 AI_USAGE_DATA_DIR="$HOME/Library/Application Support/my-ai-usage" \
@@ -120,11 +125,18 @@ APP_BUNDLE_ID="local.my-ai-usage-widget" \
 ./widget/build.sh
 ```
 
-### ビルド済みのアプリをほかの Mac へ配る
+### Install a prebuilt app on another Mac
 
-同じソースと設定でビルドしたアプリを zip にまとめておくと、配る先ではビルドせずに配置・登録できます。zip はアプリ（既定名は `AI Usage.app`）を最上位に含む形で作り、配る先で `AI_USAGE_WIDGET_ARCHIVE` に zip のパスを指定して `./widget/build.sh` を実行します。CPU の種類、ソース、`APP_NAME`・`APP_BUNDLE_ID`・`DATA_DIR_REL` のいずれかが異なる zip は、配置せずにエラーで止まります。配る先に同じ条件でビルドしたアプリがすでにある場合は、zip を使わずに終了します。
+On the build Mac, create a ZIP archive with the app bundle (`AI Usage.app` by default) at the top level.
 
 ```sh
 ditto -c -k --keepParent "/Applications/AI Usage.app" ai-usage-widget.zip
+```
+
+Copy the archive to the repository root on the other Mac. To install and register the app without rebuilding it, pass the archive path in `AI_USAGE_WIDGET_ARCHIVE`.
+
+```sh
 AI_USAGE_WIDGET_ARCHIVE="$PWD/ai-usage-widget.zip" ./widget/build.sh
 ```
+
+The CPU architecture, source files, `APP_NAME`, `APP_BUNDLE_ID`, and `DATA_DIR_REL` must match the original build. If any differ, the script stops with an error before installing the app. If a matching build is already installed, the script skips the archive.

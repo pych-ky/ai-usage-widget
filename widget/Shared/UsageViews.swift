@@ -1,260 +1,235 @@
-// Shared SwiftUI views for usage cards: palette, progress bars, legend and rows.
+// Shared SwiftUI views for usage cards, progress bars and account summaries.
 import SwiftUI
 
-// MARK: - Theme palette
-
 enum UsagePalette {
-    static let canvas = Color(red: 0.055, green: 0.067, blue: 0.090)           // #0e1117
-    static let cardBackground = Color.white.opacity(0.045)
-    static let cardBorder = Color.white.opacity(0.08)
-    static let divider = Color.white.opacity(0.09)
-    static let trackBackground = Color.white.opacity(0.10)
-
-    static let teal = Color(red: 0.20, green: 0.84, blue: 0.67)                // #33d6ab
-    static let amber = Color(red: 0.96, green: 0.62, blue: 0.04)               // #f59e0b
-    static let staleFill = Color(red: 0.20, green: 0.84, blue: 0.67).opacity(0.24)
-    static let staleStroke = Color(red: 0.20, green: 0.84, blue: 0.67).opacity(0.55)
-    static let stripeColor = Color.white.opacity(0.14)
-
-    static let textPrimary = Color(white: 0.96)
-    static let textSecondary = Color(white: 0.72)
-    static let textMuted = Color(white: 0.52)
+    static let canvas = LinearGradient(
+        colors: [Color(red: 0.075, green: 0.11, blue: 0.16), Color(red: 0.045, green: 0.06, blue: 0.09)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+    static let cardBackground = Color.white.opacity(0.055)
+    static let cardBorder = Color.white.opacity(0.09)
+    static let divider = Color.white.opacity(0.11)
+    static let trackBackground = Color.white.opacity(0.12)
+    static let teal = Color(red: 0.30, green: 0.88, blue: 0.75)
+    static let amber = Color(red: 1, green: 0.76, blue: 0.34)
+    static let coral = Color(red: 1, green: 0.49, blue: 0.48)
+    static let textPrimary = Color(white: 0.97)
+    static let textSecondary = Color(red: 0.81, green: 0.85, blue: 0.91)
+    static let textMuted = Color(red: 0.64, green: 0.70, blue: 0.78)
 }
 
-// MARK: - Progress bar
+extension QuotaRowModel {
+    var tint: Color {
+        switch barKind {
+        case .normal: return UsagePalette.teal
+        case .low: return percent == 0 ? UsagePalette.coral : UsagePalette.amber
+        case .stale, .unknown: return UsagePalette.textMuted
+        }
+    }
+
+    var valueDescription: String {
+        let value = percent == nil ? percentText : "残り\(percentText)"
+        return barKind == .stale ? "前回の値、\(value)" : value
+    }
+
+    var compactLabel: String {
+        switch label {
+        case "週次・全モデル": return "週次・全体"
+        case "Gemini 5時間": return "5時間枠"
+        case "Gemini週次": return "週次枠"
+        default:
+            guard label.contains(" ") else { return label }
+            return label.replacingOccurrences(of: "時間枠", with: "h")
+                .replacingOccurrences(of: "週次枠", with: "週次")
+        }
+    }
+}
 
 struct QuotaBarView: View {
-    let percent: Double?
-    let kind: BarKind
-    let height: CGFloat
+    let row: QuotaRowModel
 
     var body: some View {
         GeometryReader { geo in
-            let radius = height / 2
+            let width = geo.size.width
+            let height = geo.size.height
+            let fill = min(width, max(height, width * (row.percent ?? 0) / 100))
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: radius)
-                    .fill(UsagePalette.trackBackground)
-
-                switch kind {
-                case .normal:
-                    fillBar(width: barWidth(total: geo.size.width), radius: radius)
-                        .fill(UsagePalette.teal)
-                case .low:
-                    fillBar(width: barWidth(total: geo.size.width), radius: radius)
-                        .fill(UsagePalette.amber)
-                case .stale:
-                    let w = barWidth(total: geo.size.width)
-                    if w > 0 {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: radius)
-                                .fill(UsagePalette.staleFill)
-                            RoundedRectangle(cornerRadius: radius)
-                                .strokeBorder(
-                                    UsagePalette.staleStroke,
-                                    style: StrokeStyle(lineWidth: 1, dash: [3, 2])
-                                )
-                        }
-                        .frame(width: w, height: height)
+                Capsule().fill(UsagePalette.trackBackground)
+                if let percent = row.percent, percent > 0 {
+                    if row.barKind == .stale {
+                        Capsule().strokeBorder(row.tint, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            .frame(width: fill)
+                    } else {
+                        Capsule().fill(row.tint).frame(width: fill)
                     }
-                case .unknown:
-                    DiagonalStripesView()
-                        .clipShape(RoundedRectangle(cornerRadius: radius))
+                } else if row.barKind == .unknown {
+                    Canvas { context, size in
+                        var path = Path()
+                        for x in stride(from: -size.height, to: size.width, by: 6) {
+                            path.move(to: CGPoint(x: x, y: size.height))
+                            path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                        }
+                        context.stroke(path, with: .color(row.tint.opacity(0.5)), lineWidth: 2)
+                    }
+                    .clipShape(Capsule())
                 }
             }
         }
-        .frame(height: height)
-    }
-
-    private func barWidth(total: CGFloat) -> CGFloat {
-        guard let pct = percent, pct > 0 else { return 0 }
-        return max(height, total * CGFloat(min(max(pct, 0), 100) / 100.0))
-    }
-
-    private func fillBar(width: CGFloat, radius: CGFloat) -> some Shape {
-        BarFillShape(width: width, cornerRadius: radius)
+        .accessibilityHidden(true)
     }
 }
 
-private struct BarFillShape: Shape {
-    let width: CGFloat
-    let cornerRadius: CGFloat
+struct QuotaValue: View {
+    let row: QuotaRowModel
 
-    func path(in rect: CGRect) -> Path {
-        guard width > 0 else { return Path() }
-        let barRect = CGRect(x: 0, y: 0, width: min(width, rect.width), height: rect.height)
-        return Path(roundedRect: barRect, cornerRadius: cornerRadius)
-    }
-}
-
-struct DiagonalStripesView: View {
     var body: some View {
-        Canvas { context, size in
-            let step: CGFloat = 7
-            var path = Path()
-            var x: CGFloat = -size.height
-            while x < size.width + size.height {
-                path.move(to: CGPoint(x: x, y: size.height))
-                path.addLine(to: CGPoint(x: x + size.height, y: 0))
-                x += step
+        Group {
+            if row.barKind == .stale {
+                Text("\(Image(systemName: "clock")) \(row.percentText)")
+            } else {
+                Text(row.percentText)
             }
-            context.stroke(path, with: .color(UsagePalette.stripeColor), lineWidth: 2)
         }
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .foregroundStyle(row.barKind == .normal ? UsagePalette.textPrimary : row.tint)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.valueDescription)
     }
 }
-
-// MARK: - Legend
 
 struct UsageLegendView: View {
     var body: some View {
-        HStack(spacing: 12) {
-            legendItem(label: "残量", kind: .normal)
-            legendItem(label: "残り50%未満", kind: .low)
-            legendItem(label: "古い観測値", kind: .stale)
-            legendItem(label: "未取得・不明", kind: .unknown)
+        HStack(spacing: 13) {
+            legend("残り50%以上", color: UsagePalette.teal)
+            legend("50%未満", color: UsagePalette.amber)
+            legend("残りなし", color: UsagePalette.coral)
+            Label("前回の値", systemImage: "clock")
         }
+        .font(.system(size: 11))
+        .foregroundStyle(UsagePalette.textSecondary)
+        .lineLimit(1)
     }
 
-    private func legendItem(label: String, kind: BarKind) -> some View {
+    // Pair a quota indicator color with its label.
+    private func legend(_ title: String, color: Color) -> some View {
         HStack(spacing: 5) {
-            QuotaBarView(percent: 100, kind: kind, height: 6)
-                .frame(width: 16)
-            Text(label)
-                .font(.system(size: 11.5))
-                .foregroundStyle(UsagePalette.textSecondary)
-                .lineLimit(1)
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(title)
         }
     }
 }
 
-// MARK: - Account card
+enum CardStyle {
+    case list, compact, detail
+
+    // Select the measurement for the current display style.
+    func size(_ list: CGFloat, _ compact: CGFloat, _ detail: CGFloat) -> CGFloat {
+        switch self {
+        case .list: return list
+        case .compact: return compact
+        case .detail: return detail
+        }
+    }
+}
 
 struct AccountCardView: View {
     let card: AccountCardModel
-    let compact: Bool
+    let style: CardStyle
+
+    private var list: Bool { style == .list }
+    private var detail: Bool { style == .detail }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 5.5 : 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(headerTitle)
-                    .font(.system(size: compact ? 13.5 : 14.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: style.size(1, 5, 10)) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(card.title)
+                    .font(.system(size: style.size(12, 13.5, 16), weight: .semibold))
                     .foregroundStyle(UsagePalette.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Spacer(minLength: 4)
-                Text(card.timestampText)
-                    .font(.system(size: compact ? 11 : 11.5))
-                    .foregroundStyle(UsagePalette.textMuted)
-                    .monospacedDigit()
-                    .lineLimit(1)
+                    .lineLimit(detail ? nil : 1)
+                    .minimumScaleFactor(0.8)
+                    .layoutPriority(1)
+                if !list, let plan = card.plan, !plan.isEmpty {
+                    Text(plan)
+                        .font(.system(size: detail ? 12 : 11, weight: .medium))
+                        .foregroundStyle(UsagePalette.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if card.errorMessage == nil {
+                    Text(card.timestampText)
+                        .font(.system(size: style.size(10, 10.5, 12)))
+                        .monospacedDigit()
+                        .foregroundStyle(UsagePalette.textMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
 
-            if let err = card.errorMessage {
-                Text(err)
-                    .font(.system(size: compact ? 11.5 : 12.5))
-                    .foregroundStyle(UsagePalette.amber)
-            } else if let notice = card.notice {
-                Text(notice)
-                    .font(.system(size: compact ? 11.5 : 12.5))
-                    .foregroundStyle(UsagePalette.textMuted)
+            if let message = card.errorMessage ?? card.notice {
+                Text(message)
+                    .font(.system(size: style.size(11, 12, 13)))
+                    .foregroundStyle(card.errorMessage == nil ? UsagePalette.textMuted : UsagePalette.amber)
+                    .lineLimit(detail ? nil : 2)
             } else {
-                VStack(alignment: .leading, spacing: compact ? 4.5 : 6) {
-                    ForEach(card.rows) { row in
-                        QuotaRowView(row: row, compact: compact)
-                    }
+                ForEach(card.rows) { row in
+                    quotaRow(row)
                 }
             }
 
-            if !card.footerNotes.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(card.footerNotes, id: \.self) { note in
-                        Text(note)
-                            .font(.system(size: compact ? 10 : 10.5))
-                            .foregroundStyle(UsagePalette.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            if !list {
+                ForEach(card.footerNotes, id: \.self) { note in
+                    Text(note)
+                        .font(.system(size: detail ? 12 : 10.5))
+                        .foregroundStyle(UsagePalette.textMuted)
                 }
-                .padding(.top, 1)
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, compact ? 6.5 : 8.5)
+        .padding(.horizontal, style.size(0, 12, 18))
+        .padding(.vertical, style.size(0, 8, 15))
         .fixedSize(horizontal: false, vertical: true)
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(UsagePalette.cardBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(UsagePalette.cardBorder, lineWidth: 1)
-                )
-        )
-    }
-
-    private var headerTitle: String {
-        if let plan = card.plan, !plan.isEmpty {
-            return "\(card.title)（\(plan)）"
+        .background {
+            if !list {
+                RoundedRectangle(cornerRadius: 13)
+                    .fill(UsagePalette.cardBackground)
+                    .strokeBorder(UsagePalette.cardBorder, lineWidth: 1)
+            }
         }
-        return card.title
     }
-}
 
-struct QuotaRowView: View {
-    let row: QuotaRowModel
-    let compact: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 1.5 : 2) {
-            HStack(alignment: .center, spacing: 8) {
+    // Display the value, bar and reset information for one window.
+    private func quotaRow(_ row: QuotaRowModel) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: list ? 6 : 8) {
                 Text(row.label)
-                    .font(.system(size: compact ? 12.5 : 13))
+                    .font(.system(size: style.size(11, 12, 13)))
                     .foregroundStyle(UsagePalette.textSecondary)
-                    .frame(width: compact ? 86 : 92, alignment: .leading)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                QuotaBarView(percent: row.percent, kind: row.barKind, height: compact ? 6 : 6.5)
-
-                Text(row.percentText)
-                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
-                    .foregroundStyle(percentColor)
-                    .monospacedDigit()
-                    .frame(width: compact ? 45 : 48, alignment: .trailing)
-                    .lineLimit(1)
-
-                Text(compactResetText)
-                    .font(.system(size: compact ? 11.5 : 12))
+                    .lineLimit(detail ? nil : 1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: style.size(84, 90, 124), alignment: .leading)
+                QuotaBarView(row: row)
+                    .frame(height: style.size(5, 6, 8))
+                QuotaValue(row: row)
+                    .font(.system(size: style.size(12, 13, 15), weight: .semibold))
+                    .frame(width: style.size(51, 54, 76), alignment: .trailing)
+                let reset = detail ? row.resetText + (row.timeLeft.map { "（あと\($0)）" } ?? "") : row.resetText
+                Text(reset)
+                    .font(.system(size: style.size(10.5, 11, 12)))
                     .foregroundStyle(UsagePalette.textMuted)
                     .monospacedDigit()
-                    .frame(width: compact ? 78 : 82, alignment: .trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .lineLimit(detail ? nil : 1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: style.size(75, 82, 188), alignment: .trailing)
+                    .accessibilityLabel("リセット \(reset)")
             }
-
-            if let note = row.subNote {
+            if !list, let note = row.subNote {
                 Text(note)
-                    .font(.system(size: compact ? 10 : 11))
+                    .font(.system(size: detail ? 12 : 10.5))
                     .foregroundStyle(UsagePalette.textMuted)
-                    .padding(.leading, compact ? 94 : 100)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, detail ? 132 : 98)
             }
         }
-    }
-
-    private var compactResetText: String {
-        if row.resetText.hasPrefix("リセット ") {
-            return String(row.resetText.dropFirst("リセット ".count))
-        }
-        if row.resetText.hasPrefix("resets ") {
-            return String(row.resetText.dropFirst("resets ".count))
-        }
-        return row.resetText.replacingOccurrences(of: " にリセット済み", with: " 済")
-    }
-
-    private var percentColor: Color {
-        switch row.barKind {
-        case .normal: return UsagePalette.textPrimary
-        case .low: return UsagePalette.amber
-        case .stale: return UsagePalette.textPrimary.opacity(0.85)
-        case .unknown: return UsagePalette.textMuted
-        }
+        .accessibilityElement(children: .combine)
     }
 }

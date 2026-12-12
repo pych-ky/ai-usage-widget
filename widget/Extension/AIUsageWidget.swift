@@ -1,4 +1,4 @@
-// WidgetKit extension: timeline provider and the medium, large and extra large layouts.
+// WidgetKit extension: timeline provider and adaptive quota layouts.
 import WidgetKit
 import SwiftUI
 
@@ -8,20 +8,32 @@ struct UsageEntry: TimelineEntry {
 }
 
 struct UsageTimelineProvider: TimelineProvider {
+    // Provide the placeholder entry for the widget gallery.
     func placeholder(in context: Context) -> UsageEntry {
         UsageEntry(date: Date(), snapshot: UsageLoader.load())
     }
 
+    // Supply a preview of the current usage.
     func getSnapshot(in context: Context, completion: @escaping (UsageEntry) -> Void) {
         let now = Date()
         completion(UsageEntry(date: now, snapshot: UsageLoader.load(now: now)))
     }
 
+    // Send the current timeline to WidgetKit.
     func getTimeline(in context: Context, completion: @escaping (Timeline<UsageEntry>) -> Void) {
-        let now = Date()
-        let snapshot = UsageLoader.load(now: now)
-        let entry = UsageEntry(date: now, snapshot: snapshot)
-        completion(Timeline(entries: [entry], policy: .after(snapshot.nextSuggestedRefresh)))
+        completion(timeline(from: UsageLoader.defaultDataDirectory(), now: Date()))
+    }
+
+    // Schedule entries for changes in quota freshness.
+    func timeline(from directory: URL, now: Date) -> Timeline<UsageEntry> {
+        var loader = UsageLoader(from: directory, now: now)
+        let snapshot = loader.snapshot()
+        var entries = [UsageEntry(date: now, snapshot: snapshot)]
+        // WidgetKit can request the next timeline later than the suggested refresh date.
+        for expiry in loader.expirations.sorted() {
+            entries.append(UsageEntry(date: expiry, snapshot: loader.snapshot(at: expiry)))
+        }
+        return Timeline(entries: entries, policy: .after(snapshot.nextSuggestedRefresh))
     }
 }
 
@@ -29,20 +41,33 @@ struct AIUsageWidgetView: View {
     @Environment(\.widgetFamily) private var family
     let entry: UsageEntry
 
+    private var cards: [AccountCardModel] { entry.snapshot.cards }
+
     var body: some View {
         Group {
             if let notice = entry.snapshot.notice {
-                Text(notice)
-                    .font(.system(size: 13))
-                    .foregroundStyle(UsagePalette.textMuted)
+                VStack(spacing: 8) {
+                    Image(systemName: "gauge.with.dots.needle.50percent")
+                        .font(.title2)
+                        .foregroundStyle(UsagePalette.teal)
+                    Text(notice)
+                        .font(.system(size: 13))
+                        .foregroundStyle(UsagePalette.textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(12)
             } else {
                 switch family {
                 case .systemExtraLarge:
                     extraLargeBody
                 case .systemLarge:
                     largeBody
+                case .systemMedium where cards.count == 1:
+                    largeBody
                 default:
-                    mediumBody
+                    summary(small: family == .systemSmall)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 10)
                 }
             }
         }
@@ -50,98 +75,204 @@ struct AIUsageWidgetView: View {
         .containerBackground(UsagePalette.canvas, for: .widget)
     }
 
-    // MARK: Extra Large (~704x344): balanced 2-column dashboard for configured accounts
+    // Display the widget title and update status.
+    private func heading(small: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "gauge.with.dots.needle.50percent")
+                .foregroundStyle(UsagePalette.teal)
+            Text("AI利用枠")
+                .foregroundStyle(UsagePalette.textPrimary)
+            Spacer(minLength: 0)
+            if small {
+                Text("残り")
+                    .font(.system(size: 10))
+                    .foregroundStyle(UsagePalette.textMuted)
+            } else {
+                Text(entry.snapshot.updatedText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(UsagePalette.textMuted)
+                    .monospacedDigit()
+            }
+        }
+        .font(.system(size: small ? 11.5 : 13, weight: .semibold))
+        .lineLimit(1)
+    }
 
     private var extraLargeBody: some View {
-        let (leftCards, rightCards) = splitColumns(entry.snapshot.cards)
-        let compact = max(leftCards.count, rightCards.count) >= 3
-
-        return VStack(alignment: .leading, spacing: compact ? 6.5 : 8) {
-            HStack(alignment: .center) {
-                Text("AI利用枠")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(UsagePalette.textPrimary)
-                Spacer()
+        let (left, right) = splitColumns(cards)
+        return VStack(spacing: 9) {
+            HStack(spacing: 22) {
+                heading()
                 UsageLegendView()
             }
-
-            HStack(alignment: .top, spacing: 12) {
-                VStack(spacing: compact ? 6.5 : 8.5) {
-                    ForEach(leftCards) { card in
-                        AccountCardView(card: card, compact: compact)
-                    }
-                    Spacer(minLength: 0)
+            HStack(alignment: .top, spacing: 10) {
+                column(left)
+                if !right.isEmpty {
+                    column(right)
                 }
-                .frame(maxWidth: .infinity)
-
-                VStack(spacing: compact ? 6.5 : 8.5) {
-                    ForEach(rightCards) { card in
-                        AccountCardView(card: card, compact: compact)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, compact ? 10 : 12)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 12)
     }
 
-    // MARK: Large (~344x344): airy native-style sectioned list with clear hierarchy
+    // Arrange account cards in one column.
+    private func column(_ accounts: [AccountCardModel]) -> some View {
+        ViewThatFits(in: .vertical) {
+            VStack(spacing: 8) {
+                ForEach(accounts) { card in
+                    AccountCardView(card: card, style: .compact)
+                }
+                Spacer(minLength: 0)
+            }
+            sections(accounts)
+            summaryRows(accounts, small: false, capacity: 11)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
 
     private var largeBody: some View {
-        let cards = entry.snapshot.cards
-        let commonFetched = dominantFetchedTimestamp(in: cards)
-        let totalRows = cards.reduce(0) { $0 + max($1.rows.count, 1) }
-        let dense = cards.count > 5 || totalRows > 10
+        VStack(spacing: 4) {
+            heading()
+            column(cards)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
 
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("AI利用枠")
-                    .font(.system(size: dense ? 12 : 13, weight: .semibold))
-                    .foregroundStyle(UsagePalette.textPrimary)
-                Spacer()
-                if let commonFetched {
-                    Text(commonFetched)
-                        .font(.system(size: dense ? 10 : 10.5))
-                        .foregroundStyle(UsagePalette.textMuted)
-                        .monospacedDigit()
-                }
-            }
-            .padding(.bottom, dense ? 3 : 5)
-
-            ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
-                if index > 0 {
-                    Rectangle()
-                        .fill(UsagePalette.divider)
+    // Separate account cards in the list layout.
+    private func sections(_ accounts: [AccountCardModel]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(accounts) { card in
+                if card.id != accounts.first?.id {
+                    Rectangle().fill(UsagePalette.divider)
                         .frame(height: 1)
-                        .padding(.vertical, dense ? 2 : 3.5)
+                        .padding(.vertical, 1)
                 }
-                largeSection(card, hideTimestampIfMatches: commonFetched, dense: dense)
+                AccountCardView(card: card, style: .list)
             }
-
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, dense ? 14 : 15)
-        .padding(.vertical, dense ? 8 : 10)
     }
 
-    // MARK: Medium (~344x164): one key row per service
-
-    private var mediumBody: some View {
-        let cards = entry.snapshot.cards
-        let compact = cards.count > 5
-
-        return VStack(alignment: .leading, spacing: compact ? 4 : 6) {
-            ForEach(cards) { card in
-                mediumSummaryRow(card, compact: compact)
+    // Build the compact account overview.
+    private func summary(small: Bool) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                heading(small: small)
+                if !small {
+                    Text("残り")
+                        .frame(width: 43, alignment: .trailing)
+                    Text("リセット")
+                        .frame(width: 69, alignment: .trailing)
+                }
+            }
+            .font(.system(size: 10.5))
+            .foregroundStyle(UsagePalette.textMuted)
+            if small, cards.count == 1, let card = cards.first {
+                singleAccount(card)
+            } else {
+                summaryRows(cards, small: small, capacity: 6)
             }
         }
-        .padding(.horizontal, compact ? 14 : 16)
-        .padding(.vertical, compact ? 9 : 14)
     }
 
-    // MARK: Section & compact helpers
+    // Display the leading quota for one account.
+    private func singleAccount(_ card: AccountCardModel) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(card.shortTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(UsagePalette.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            if let row = card.headline {
+                HStack(alignment: .firstTextBaseline) {
+                    QuotaValue(row: row)
+                        .font(.system(size: 27, weight: .bold, design: .rounded))
+                    Spacer(minLength: 0)
+                    Text(row.compactLabel)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                QuotaBarView(row: row).frame(height: 7)
+                Text(row.barKind == .stale ? card.timestampText : "リセット \(row.resetText)")
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.top, 4)
+            } else {
+                Text(card.errorMessage ?? card.notice ?? "未取得")
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(UsagePalette.textSecondary)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    // Fit account summaries into the available rows.
+    private func summaryRows(_ accounts: [AccountCardModel], small: Bool, capacity: Int) -> some View {
+        let count = accounts.count > capacity ? capacity - 1 : accounts.count
+        return VStack(spacing: 0) {
+            ForEach(accounts.prefix(count)) { card in
+                summaryRow(card, small: small)
+                    .frame(maxHeight: .infinity)
+            }
+            if accounts.count > count {
+                Text("ほか \(accounts.count - count) 件をアプリで表示")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(UsagePalette.teal)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+    }
+
+    // Show an account's remaining quota and reset time.
+    private func summaryRow(_ card: AccountCardModel, small: Bool) -> some View {
+        let row = card.headline
+        return HStack(spacing: small ? 4 : 6) {
+            Text(card.shortTitle)
+                .font(.system(size: small ? 11 : 12, weight: .medium))
+                .foregroundStyle(UsagePalette.textPrimary)
+                .frame(minWidth: 72, maxWidth: small ? 90 : 94, alignment: .leading)
+            if let row, row.barKind != .stale {
+                if !small {
+                    Text(row.compactLabel)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(UsagePalette.textSecondary)
+                        .frame(width: 53, alignment: .leading)
+                    QuotaBarView(row: row).frame(minWidth: 30, maxHeight: 5.5)
+                }
+                QuotaValue(row: row)
+                    .font(.system(size: small ? 11.5 : 13, weight: .semibold))
+                    .frame(width: small ? 38 : 43, alignment: .trailing)
+                if !small {
+                    Text(row.resetText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(UsagePalette.textMuted)
+                        .monospacedDigit()
+                        .frame(width: 69, alignment: .trailing)
+                        .accessibilityLabel("リセット \(row.resetText)")
+                }
+            } else {
+                Spacer(minLength: 0)
+                if row?.barKind == .stale {
+                    Label(small ? "更新待ち" : "更新待ち  \(card.timestampText)", systemImage: "clock")
+                        .foregroundStyle(UsagePalette.textMuted)
+                } else if let notice = card.notice {
+                    Text(small ? "枠なし" : notice)
+                        .foregroundStyle(UsagePalette.textMuted)
+                } else {
+                    Text(small ? "未取得" : card.errorMessage ?? "未取得")
+                        .foregroundStyle(UsagePalette.amber)
+                }
+            }
+        }
+        .font(.system(size: 11))
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .accessibilityElement(children: .combine)
+    }
 
     // Splits cards into two columns with roughly equal estimated heights.
     private func splitColumns(_ cards: [AccountCardModel]) -> ([AccountCardModel], [AccountCardModel]) {
@@ -164,149 +295,6 @@ struct AIUsageWidgetView: View {
         }
         return (Array(cards[..<bestSplit]), Array(cards[bestSplit...]))
     }
-
-    private func dominantFetchedTimestamp(in cards: [AccountCardModel]) -> String? {
-        let fetched = cards.map(\.timestampText).filter { $0.hasSuffix("取得") }
-        guard !fetched.isEmpty else { return nil }
-        var counts: [String: Int] = [:]
-        for ts in fetched { counts[ts, default: 0] += 1 }
-        return counts.max(by: { $0.value < $1.value })?.key
-    }
-
-    // Renders one account section of the large widget; dense tightens spacing for long content.
-    private func largeSection(_ card: AccountCardModel, hideTimestampIfMatches common: String?, dense: Bool) -> some View {
-        let showTimestamp = !card.timestampText.isEmpty && card.timestampText != common
-
-        return VStack(alignment: .leading, spacing: dense ? 1.5 : 2.5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(card.title)
-                    .font(.system(size: dense ? 11.5 : 12.5, weight: .medium))
-                    .foregroundStyle(UsagePalette.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Spacer(minLength: 4)
-                if showTimestamp {
-                    Text(card.timestampText)
-                        .font(.system(size: dense ? 10 : 10.5))
-                        .foregroundStyle(UsagePalette.textMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-            }
-
-            if let err = card.errorMessage {
-                Text(err)
-                    .font(.system(size: dense ? 10.5 : 11.5))
-                    .foregroundStyle(UsagePalette.amber)
-                    .lineLimit(1)
-            } else if let notice = card.notice {
-                Text(notice)
-                    .font(.system(size: dense ? 10.5 : 11.5))
-                    .foregroundStyle(UsagePalette.textMuted)
-                    .lineLimit(1)
-            } else {
-                VStack(alignment: .leading, spacing: dense ? 1.5 : 2) {
-                    ForEach(card.rows) { row in
-                        HStack(spacing: dense ? 7 : 8) {
-                            Text(row.label)
-                                .font(.system(size: dense ? 11 : 12))
-                                .foregroundStyle(UsagePalette.textSecondary)
-                                .frame(width: dense ? 80 : 84, alignment: .leading)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            QuotaBarView(percent: row.percent, kind: row.barKind, height: dense ? 5 : 5.5)
-                            Text(row.percentText)
-                                .font(.system(size: dense ? 11.5 : 12.5, weight: .semibold))
-                                .foregroundStyle(percentColor(for: row.barKind))
-                                .monospacedDigit()
-                                .frame(width: dense ? 40 : 44, alignment: .trailing)
-                                .lineLimit(1)
-                            Text(shortReset(row.resetText))
-                                .font(.system(size: dense ? 10 : 10.5))
-                                .foregroundStyle(UsagePalette.textMuted)
-                                .monospacedDigit()
-                                .frame(width: dense ? 68 : 72, alignment: .trailing)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                    }
-                }
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // Renders one account as a single headline row in the medium widget.
-    private func mediumSummaryRow(_ card: AccountCardModel, compact: Bool) -> some View {
-        let primary = pickHeadlineRow(card)
-        return HStack(spacing: compact ? 7 : 8) {
-            Text(card.shortTitle)
-                .font(.system(size: compact ? 12 : 13, weight: .medium))
-                .foregroundStyle(UsagePalette.textPrimary)
-                .frame(width: compact ? 98 : 92, alignment: .leading)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-
-            if let row = primary {
-                QuotaBarView(percent: row.percent, kind: row.barKind, height: compact ? 5.5 : 6)
-                Text(row.percentText)
-                    .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-                    .foregroundStyle(percentColor(for: row.barKind))
-                    .monospacedDigit()
-                    .frame(width: compact ? 42 : 46, alignment: .trailing)
-                    .lineLimit(1)
-                Text(shortReset(row.resetText))
-                    .font(.system(size: compact ? 11 : 11.5))
-                    .foregroundStyle(UsagePalette.textMuted)
-                    .monospacedDigit()
-                    .frame(width: compact ? 70 : 74, alignment: .trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            } else if let notice = card.notice {
-                Spacer(minLength: 0)
-                Text(notice)
-                    .font(.system(size: compact ? 11 : 11.5))
-                    .foregroundStyle(UsagePalette.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            } else {
-                QuotaBarView(percent: nil, kind: .unknown, height: compact ? 5.5 : 6)
-                Text("未取得")
-                    .font(.system(size: compact ? 11 : 11.5))
-                    .foregroundStyle(UsagePalette.textMuted)
-                    .frame(width: compact ? 120 : 128, alignment: .trailing)
-            }
-        }
-        .frame(maxHeight: .infinity)
-    }
-
-    private func pickHeadlineRow(_ card: AccountCardModel) -> QuotaRowModel? {
-        guard !card.rows.isEmpty else { return nil }
-        let numericRows = card.rows.compactMap { row -> (QuotaRowModel, Double)? in
-            guard let pct = row.percent else { return nil }
-            return (row, pct)
-        }
-        return numericRows.min(by: { $0.1 < $1.1 })?.0 ?? card.rows.first
-    }
-
-    private func shortReset(_ text: String) -> String {
-        if text.hasPrefix("リセット ") {
-            return String(text.dropFirst("リセット ".count))
-        }
-        if text.hasPrefix("resets ") {
-            return String(text.dropFirst("resets ".count))
-        }
-        return text.replacingOccurrences(of: " にリセット済み", with: " 済")
-    }
-
-    private func percentColor(for kind: BarKind) -> Color {
-        switch kind {
-        case .normal: return UsagePalette.textPrimary
-        case .low: return UsagePalette.amber
-        case .stale: return UsagePalette.textPrimary.opacity(0.85)
-        case .unknown: return UsagePalette.textMuted
-        }
-    }
 }
 
 @main
@@ -319,7 +307,7 @@ struct AIUsageWidget: Widget {
         }
         .configurationDisplayName("AI利用枠")
         .description("AI利用枠の残量とリセット時刻を表示します。")
-        .supportedFamilies([.systemMedium, .systemLarge, .systemExtraLarge])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()
     }
 }

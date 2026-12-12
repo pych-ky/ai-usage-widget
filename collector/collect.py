@@ -90,6 +90,9 @@ EXTRA_PATH_DIRS = [
 CTTY_EXEC = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\r")
+CSI_RE = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])")
+OSC_END_RE = re.compile(r"\x07|\x1b\\")
+STRING_END_RE = re.compile(r"\x1b\\")
 
 # 対話 CLI の初期描画を止めないため、端末照会へ最小限の応答を返す。
 QUERY_PATTERNS = [
@@ -371,16 +374,17 @@ def start_pty_process(argv, workdir, rows, cols, env=None):
 
 
 def answer_queries(fd, output, answered):
-    """output 中の未応答の端末照会に応答する。answered は (番号, 個数) 辞書。"""
+    """端末照会に応答し、受信途中の照会だけを次回に持ち越す。"""
     for i, (pat, make) in enumerate(QUERY_PATTERNS):
-        matches = list(pat.finditer(output))
-        done = answered.get(i, 0)
-        for m in matches[done:]:
+        for m in pat.finditer(output, answered.get(i, 0)):
             try:
                 os.write(fd, make(m))
             except OSError:
-                return
-        answered[i] = len(matches)
+                return output
+            answered[i] = m.end()
+    answered.clear()
+    partial = re.search(rb"\x1b(?:\[[0-?]*[ -/]*)?\Z", output)
+    return partial[0] if partial else b""
 
 
 class PtyError(RuntimeError):
@@ -540,24 +544,24 @@ class TerminalScreen:
                     break
                 kind = text[i + 1]
                 if kind == "[":
-                    match = re.match(r"\x1b\[([0-?]*)([ -/]*)([@-~])", text[i:])
+                    match = CSI_RE.match(text, i)
                     if not match:
                         break
                     self._csi(*match.groups())
-                    i += match.end()
+                    i = match.end()
                     continue
                 if kind in "]P_":
-                    terminator = r"\x07|\x1b\\" if kind == "]" else r"\x1b\\"
-                    end = re.search(terminator, text[i + 2:])
+                    terminator = OSC_END_RE if kind == "]" else STRING_END_RE
+                    end = terminator.search(text, i + 2)
                     if not end:
                         break
-                    payload = text[i + 2:i + 2 + end.start()]
+                    payload = text[i + 2:end.start()]
                     if kind == "]":
                         self._osc(payload)
                     elif not (kind == "P" and payload.startswith((">|", "$q"))):
                         self.supported = False
                         self.unsupported_controls.add("ESC_" + kind)
-                    i += 2 + end.end()
+                    i = end.end()
                     continue
                 if kind in "()":
                     if i + 2 == len(text):
@@ -621,9 +625,14 @@ class TerminalScreen:
         """画面の文字や制御シーケンスをすべて解読できたか判定する。"""
         return not (self.pending or self.decoder.getstate()[0] or not self.supported)
 
-    def copilot_waiting(self):
+    def copilot_text(self):
+        """Copilot の入力待ち判定に使う画面の表記を揃える。"""
+        return " ".join(self.text().casefold().split())
+
+    def copilot_waiting(self, text=None):
         """Copilot が利用者の操作待ちで止まっている理由を返す。"""
-        text = " ".join(self.text().casefold().split())
+        if text is None:
+            text = self.copilot_text()
         blockers = (
             ("remember screen reader mode", "screen_reader_confirmation"),
             ("confirm folder trust", "folder_trust"),
@@ -636,11 +645,10 @@ class TerminalScreen:
 
     def copilot_ready(self):
         """Copilot の画面が入力を受け付けられる状態か判定する。"""
-        return (
-            self.decoded()
-            and "start of prompt indicator" in " ".join(self.text().casefold().split())
-            and self.copilot_waiting() is None
-        )
+        if not self.decoded():
+            return False
+        text = self.copilot_text()
+        return "start of prompt indicator" in text and self.copilot_waiting(text) is None
 
 
 # Codex RPC
@@ -872,7 +880,8 @@ def parse_claude_screen(text, account_id="claude-code", label="Claude Code", fal
 def run_claude_pty(argv, account_id, label):
     """Claude Code を PTY で起動し、/usage の画面から利用枠を読み取る。"""
     proc, fd = start_pty_process(argv, WORKDIR, PTY_ROWS, PTY_COLS)
-    output = b""
+    output = bytearray()
+    pending = b""
     answered = {}
     sent = False
     sent_at = None
@@ -897,15 +906,16 @@ def run_claude_pty(argv, account_id, label):
                 if not chunk:
                     exit_reason = "pty_eof"
                     break
-                output += chunk
+                output.extend(chunk)
                 last_change = clock()
-                screen.feed(chunk)
-                if response is not None:
+                if response is None:
+                    screen.feed(chunk)
+                else:
                     response.feed(chunk)
                 if b"I trust this folder" in output:
                     trust_blocked = True
                     raise PtyError("claude_trust_confirmation_required")
-                answer_queries(fd, output, answered)
+                pending = answer_queries(fd, pending + chunk, answered)
             now = clock()
             if not sent:
                 if now - last_change < 0.4:
@@ -924,13 +934,15 @@ def run_claude_pty(argv, account_id, label):
                     break
                 response = TerminalScreen(rows=PTY_ROWS, cols=PTY_COLS)
                 response.clone_cursor_from(screen)
+                startup_plan = screen_plan(startup, "claude")
                 sent = True
                 sent_at = now
                 continue
-            if response.decoded():
-                parsed = parse_claude_screen(response.text(), account_id, label)
-            else:
-                parsed = None
+            if r:
+                parsed = (
+                    parse_claude_screen(response.text(), account_id, label, fallback_plan=startup_plan)
+                    if response.decoded() else None
+                )
             # モデル別枠の見出しは必須枠より遅れて描かれるため、送信後10秒は観察を続ける。
             if (
                 parsed and parsed["status"] == "ok"
@@ -960,13 +972,9 @@ def run_claude_pty(argv, account_id, label):
         log(f"{account_id}: exit_reason={exit_reason} usage_sent={sent}"
             f" text_len={len(output) - sent_offset}{extra}")
         raise PtyError("claude_usage_unconfirmed" if sent else "claude_not_ready")
-    startup = ANSI_RE.sub("", output[:sent_offset].decode("utf-8", errors="replace"))
-    return parse_claude_screen(
-        response.text(),
-        account_id,
-        label,
-        fallback_plan=screen_plan(startup, "claude"),
-    )
+    # モデル別枠の描画を待ち終えた時点を取得時刻とする。
+    parsed["fetched_at"] = now_local().isoformat(timespec="seconds")
+    return parsed
 
 
 def fetch_claude(account_id="claude-code", label="Claude Code", cli="claude"):
@@ -1185,7 +1193,7 @@ def run_copilot_pty(argv, workdir, account_id, label):
         "USE_TGREP": "false",
     })
     proc, fd = start_pty_process(argv, workdir, COPILOT_PTY_ROWS, COPILOT_PTY_COLS, env=env)
-    output = b""
+    pending = b""
     answered = {}
     sent = False
     sent_at = None
@@ -1210,15 +1218,14 @@ def run_copilot_pty(argv, workdir, account_id, label):
                 if not chunk:
                     exit_reason = "pty_eof"
                     break
-                output += chunk
                 last_change = clock()
                 screen.feed(chunk)
                 if response is not None:
                     response.feed(chunk)
-                answer_queries(fd, output, answered)
+                pending = answer_queries(fd, pending + chunk, answered)
             now = clock()
             if not sent:
-                if screen.copilot_ready() and now - last_change >= 0.4:
+                if now - last_change >= 0.4 and screen.copilot_ready():
                     try:
                         os.write(fd, b"/usage\r")
                     except OSError:
@@ -1369,7 +1376,7 @@ def run_antigravity_pty(argv_base):
         os.chmod(hook_path, 0o700)
         settings = json.dumps({"statusLine": {"type": "command", "command": hook_path}})
         proc, fd = start_pty_process(list(argv_base) + ["--settings", settings], WORKDIR, PTY_ROWS, PTY_COLS)
-        output = b""
+        pending = b""
         answered = {}
         payload = None
         start = time.monotonic()
@@ -1383,8 +1390,7 @@ def run_antigravity_pty(argv_base):
                         break
                     if not chunk:
                         break
-                    output += chunk
-                    answer_queries(fd, output, answered)
+                    pending = answer_queries(fd, pending + chunk, answered)
                 if os.path.isfile(out_path):
                     try:
                         with open(out_path, encoding="utf-8") as fh:
