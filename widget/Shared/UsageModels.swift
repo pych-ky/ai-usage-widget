@@ -161,9 +161,8 @@ struct UsageSnapshot: Equatable {
 // MARK: - Loader & Formatter
 
 struct UsageLoader {
-    private var now: Date
+    private let now: Date
     private var nextRefresh: Date
-    private(set) var expirations: Set<Date> = []
     private var quietHours: WidgetQuietHours?
     private var accounts: [WidgetAccountConfig]?
     private var usage: AIUsageFile?
@@ -178,6 +177,11 @@ struct UsageLoader {
     }()
     private let dateTime = dateFormatter("M/d HH:mm")
     private let time = dateFormatter("HH:mm")
+    private let localCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        return cal
+    }()
 
     private static let defaultRelativePath = "Library/Application Support/ai-usage-widget"
 
@@ -197,7 +201,7 @@ struct UsageLoader {
     }
 
     // Use one batch and one set of formatters for the entire widget timeline.
-    init(from directory: URL, now: Date) {
+    private init(from directory: URL, now: Date) {
         self.now = now
         nextRefresh = now.addingTimeInterval(10 * 60)
         let decoder = JSONDecoder()
@@ -247,8 +251,7 @@ struct UsageLoader {
     }
 
     // Render the loaded batch at a timeline date.
-    mutating func snapshot(at date: Date? = nil) -> UsageSnapshot {
-        if let date { now = date }
+    private mutating func snapshot() -> UsageSnapshot {
         guard let usage else {
             return UsageSnapshot(cards: [], nextSuggestedRefresh: nextRefresh, notice: notice)
         }
@@ -278,7 +281,7 @@ struct UsageLoader {
         }
 
         let updated = usage.generatedAt.flatMap(parseISO8601)
-        let paused = quietHours?.contains(hour: Calendar.current.component(.hour, from: now)) == true
+        let paused = quietHours?.contains(hour: localCalendar.component(.hour, from: now)) == true
         let status = paused ? "定期収集は休止中" : updated.map { "\(dateTime.string(from: $0)) 更新" } ?? ""
         return UsageSnapshot(cards: cards, nextSuggestedRefresh: nextRefresh,
                              notice: cards.isEmpty ? "表示するアカウントがありません" : nil,
@@ -443,8 +446,8 @@ struct UsageLoader {
         windows: [RawWindow],
         fetched: Date?
     ) -> [QuotaRowModel] {
+        let order = ["gemini-5h", "gemini-weekly"]
         let windows = windows.sorted { lhs, rhs in
-            let order = ["gemini-5h", "gemini-weekly"]
             let li = order.firstIndex(of: lhs.name) ?? Int.max
             let ri = order.firstIndex(of: rhs.name) ?? Int.max
             if li != ri { return li < ri }
@@ -480,7 +483,7 @@ struct UsageLoader {
     private mutating func readingKind(_ current: BarKind, fetched: Date?, reset: Date?) -> BarKind {
         let expires = min(fetched?.addingTimeInterval(Self.freshness) ?? now, reset ?? .distantFuture)
         guard expires > now else { return .stale }
-        expirations.insert(expires)
+        nextRefresh = min(nextRefresh, expires)
         return current
     }
 
@@ -605,12 +608,12 @@ struct UsageLoader {
 
     // Format a quota amount for display.
     private func formatNumber(_ value: Double) -> String {
-        let nf = NumberFormatter()
-        nf.numberStyle = .decimal
-        nf.locale = Locale(identifier: "en_US")
-        nf.usesGroupingSeparator = true
-        nf.maximumFractionDigits = value.truncatingRemainder(dividingBy: 1) == 0 ? 0 : 2
-        return nf.string(from: NSNumber(value: value)) ?? String(value)
+        value.formatted(
+            .number
+                .locale(Locale(identifier: "en_US"))
+                .grouping(.automatic)
+                .precision(.fractionLength(0...2))
+        )
     }
 
     // Format remaining quota with the requested precision.
@@ -641,7 +644,7 @@ struct UsageLoader {
         fetched: Date?
     ) -> (text: String, date: Date?) {
         let date = resetsAt.flatMap(parseISO8601)
-            ?? resetText.flatMap { parseClaudeResetText($0, referenceDate: fetched ?? now) }
+            ?? resetText.flatMap { parseResetText($0, referenceDate: fetched ?? now) }
         if let date {
             recordReset(date)
             let label = date <= now ? "\(dateTime.string(from: date)) 済" : formatResetDateTime(date)
@@ -667,20 +670,17 @@ struct UsageLoader {
 
     // Use a shorter time label for resets on the same local day.
     private func formatResetDateTime(_ date: Date) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .current
-        if cal.isDate(date, inSameDayAs: now) {
+        if localCalendar.isDate(date, inSameDayAs: now) {
             return "今日 \(time.string(from: date))"
         }
         return dateTime.string(from: date)
     }
 
-    // Interpret a Claude reset label relative to the collection date.
-    private func parseClaudeResetText(_ raw: String, referenceDate: Date) -> Date? {
+    // Interpret a human-readable reset label relative to the collection date.
+    private func parseResetText(_ raw: String, referenceDate: Date) -> Date? {
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasPrefix("Resets ") {
-            cleaned = String(cleaned.dropFirst("Resets ".count))
-        }
+            .replacingOccurrences(of: #"^resets?[\s:：]+(on\s+)?"#, with: "", options: options)
         var tz = TimeZone.current
         if let open = cleaned.lastIndex(of: "("), let close = cleaned.lastIndex(of: ")"), open < close {
             let tzName = String(cleaned[cleaned.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
@@ -689,6 +689,7 @@ struct UsageLoader {
             }
             cleaned = String(cleaned[..<open]).trimmingCharacters(in: .whitespaces)
         }
+        cleaned = cleaned.replacingOccurrences(of: #"\s+(?=[ap]m$)"#, with: "", options: options)
 
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = tz
@@ -712,20 +713,25 @@ struct UsageLoader {
         let normalized = cleaned
             .replacingOccurrences(of: " at ", with: " ")
             .replacingOccurrences(of: ",", with: " ")
-        let tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var year: Int?
+        if tokens.count == 4, let explicit = Int(tokens[2]) {
+            year = explicit
+            tokens.remove(at: 2)
+        }
         if tokens.count == 3,
            let month = englishMonth(tokens[0]),
            let day = Int(tokens[1]),
            let (hour, minute) = parse12HourTime(tokens[2]) {
             var comps = DateComponents()
             comps.timeZone = tz
-            comps.year = refParts.year
+            comps.year = year ?? refParts.year
             comps.month = month
             comps.day = day
             comps.hour = hour
             comps.minute = minute
             guard var candidate = cal.date(from: comps) else { return nil }
-            if candidate < referenceDate.addingTimeInterval(-180 * 86400) {
+            if year == nil, candidate < referenceDate.addingTimeInterval(-180 * 86400) {
                 comps.year = (refParts.year ?? 2026) + 1
                 candidate = cal.date(from: comps) ?? candidate
             }

@@ -17,7 +17,6 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import termios
 import threading
 import time
@@ -36,8 +35,10 @@ WIDGET_APP_EXEC = DEFAULT_WIDGET_APP_EXEC
 COPILOT_WORKDIR = None
 
 TIMEOUT = 90  # RPC読取り・PTY観察の上限秒数
-AGY_TIMEOUT = 30  # Antigravity CLI起動時のstatusLine更新待機秒数
+AGY_TIMEOUT = 30  # Antigravity CLI から利用枠を取得する上限秒数
 ORCA_TIMEOUT = 30  # Orca CLI からアカウント利用枠を取得する上限秒数
+LOG_MAX_BYTES = 512 * 1024
+LOG_KEEP_BYTES = 256 * 1024
 PTY_ROWS, PTY_COLS = 120, 220
 COPILOT_PTY_ROWS, COPILOT_PTY_COLS = 50, 140
 
@@ -204,6 +205,24 @@ def log(msg):
         pass
 
 
+def trim_log():
+    """収集ログが上限を超えたら、末尾の履歴を行単位で残して切り詰める。"""
+    try:
+        size = os.path.getsize(LOG_PATH)
+        if size <= LOG_MAX_BYTES:
+            return
+        with open(LOG_PATH, "rb") as fh:
+            fh.seek(size - LOG_KEEP_BYTES)
+            fh.readline()
+            data = fh.read()
+        tmp = f"{LOG_PATH}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, LOG_PATH)
+    except OSError:
+        pass
+
+
 def write_json(path, payload):
     """JSONを一時ファイルに書き終えてから保存先を置き換える。"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -262,7 +281,7 @@ def screen_plan(text, provider):
 
 def screen_reset(text):
     """対象セクション内のリセット表示を位置制限なしで抽出する。"""
-    matches = list(re.finditer(r"\bResets?\b[ \t]*(?:[:：][ \t]*)?[^\s:：][^\n]*", text, re.I))
+    matches = list(re.finditer(r"\bResets?\b[ \t]*(?:[:：][ \t]*)?[^\s:：·•][^\n·•]*", text, re.I))
     return matches[-1].group(0).strip() if matches else None
 
 
@@ -1062,7 +1081,7 @@ def parse_copilot_screen(text, account_id="copilot", label="GitHub Copilot", fal
         r"^(?:Plan(?:\s*\(AI\s+Credits\))?|AI\s+Credits|AIC)\s*:?\s*$"
         r"|^(?:AI\s+Credits|AIC)[ \t]*(?:used[ \t]*)?[:：][^\n]*"
         r"|^(?:AI\s+Credits|AIC)(?=[ \t]*(?:used[ \t]*)?\d)"
-        r"|^(?:Context|Session|Model)\b[^\n]*",
+        r"|^(?:Context|Session|Weekly|Model)\b[^\n]*",
         body,
         re.I | re.M,
     ):
@@ -1187,7 +1206,9 @@ def run_copilot_pty(argv, workdir, account_id, label):
     env = dict(os.environ)
     env.update({
         "COPILOT_AUTO_UPDATE": "false",
+        "COPILOT_DISABLE_DESKTOP_NOTIFICATIONS": "1",
         "COPILOT_DISABLE_LOGIN_SHELL_ENV": "true",
+        "COPILOT_MASCOT_BLINK": "0",
         "COPILOT_PLUGIN_DIR_ONLY": "true",
         "COPILOT_TELEMETRY_DISABLED": "true",
         "USE_TGREP": "false",
@@ -1238,8 +1259,9 @@ def run_copilot_pty(argv, workdir, account_id, label):
                     sent = True
                     sent_at = now
                 continue
-            parsed = copilot_new_details(response, before, account_id, label, startup_plan)
-            confirmed = parsed if (parsed and screen.copilot_ready()) else None
+            if r:
+                parsed = copilot_new_details(response, before, account_id, label, startup_plan)
+                confirmed = parsed if (parsed and screen.copilot_ready()) else None
             if confirmed and now - last_change >= 1.0:
                 exit_reason = "success"
                 break
@@ -1278,7 +1300,14 @@ def fetch_copilot(account_id="copilot", label="GitHub Copilot", cli="copilot",
         acct = blank_account(account_id, label, provider="copilot")
         acct["error"] = "cli_missing"
         return acct
-    flags = ["--screen-reader", "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions"]
+    flags = [
+        "--screen-reader",
+        "--no-auto-update",
+        "--disable-builtin-mcps",
+        "--no-custom-instructions",
+        "--log-level",
+        "none",
+    ]
     argv = (
         ["zsh", "-ic", f"exec {cli} {' '.join(flags)}"]
         if use_login_shell
@@ -1298,7 +1327,7 @@ def fetch_copilot(account_id="copilot", label="GitHub Copilot", cli="copilot",
         return acct
 
 
-# Antigravity CLI PTY
+# Antigravity CLI
 
 def parse_antigravity_timestamp(value):
     """タイムゾーン付きのリセット時刻をローカル時刻のdatetimeへ変換する。"""
@@ -1314,121 +1343,107 @@ def parse_antigravity_timestamp(value):
 
 
 def parse_antigravity_windows(payload, observed_at, exclude_bucket_prefixes=()):
-    """agy の利用枠 JSON から表示用の枠一覧を作る。"""
-    raw_quota = payload.get("quota") if isinstance(payload, dict) else None
-    if not isinstance(raw_quota, dict):
+    """agy usage --json の利用枠 JSON から表示用の枠一覧を作る。"""
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
         return []
     excluded = tuple(str(p) for p in (exclude_bucket_prefixes or ()) if p)
     windows = []
-    for bucket_id, value in raw_quota.items():
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", bucket_id) or not isinstance(value, dict):
+    seen = set()
+    for group in groups:
+        buckets = group.get("buckets") if isinstance(group, dict) else None
+        if not isinstance(buckets, list):
             continue
-        if excluded and bucket_id.startswith(excluded):
-            continue
-        disabled = value.get("disabled", False)
-        if type(disabled) is not bool:
-            continue
-        if disabled:
-            windows.append({"name": bucket_id, "disabled": True})
-            continue
-        win = {"name": bucket_id}
-        frac = value.get("remaining_fraction")
-        amt = value.get("remaining_amount")
-        if type(frac) in (int, float) and math.isfinite(frac) and 0 <= frac <= 1:
-            win["remaining_percent"] = round(frac * 100.0, 2)
-        elif type(amt) in (int, float) and math.isfinite(amt) and amt >= 0:
-            win["remaining_amount"] = amt
-        else:
-            continue
-        reset_time = value.get("reset_time")
-        reset_secs = value.get("reset_in_seconds")
-        try:
-            if isinstance(reset_time, str) and reset_time:
-                win["resets_at"] = parse_antigravity_timestamp(reset_time).isoformat(timespec="seconds")
-            elif type(reset_secs) in (int, float) and math.isfinite(reset_secs) and reset_secs >= 0:
-                win["resets_at"] = (observed_at + timedelta(seconds=reset_secs)).astimezone().isoformat(timespec="seconds")
-        except (OverflowError, ValueError):
-            pass
-        windows.append(win)
+        for value in buckets:
+            if not isinstance(value, dict):
+                continue
+            bucket_id = value.get("id")
+            if (
+                not isinstance(bucket_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", bucket_id)
+                or bucket_id in seen
+            ):
+                continue
+            if excluded and bucket_id.startswith(excluded):
+                continue
+            disabled = value.get("disabled", False)
+            if type(disabled) is not bool:
+                continue
+            if disabled:
+                seen.add(bucket_id)
+                windows.append({"name": bucket_id, "disabled": True})
+                continue
+            win = {"name": bucket_id}
+            frac = value.get("remaining_fraction")
+            amt = value.get("remaining_amount")
+            if type(frac) in (int, float) and math.isfinite(frac) and 0 <= frac <= 1:
+                win["remaining_percent"] = round(frac * 100.0, 2)
+            elif type(amt) in (int, float) and math.isfinite(amt) and amt >= 0:
+                win["remaining_amount"] = amt
+            else:
+                continue
+            reset_time = value.get("reset_time")
+            reset_secs = value.get("reset_in_seconds")
+            try:
+                if isinstance(reset_time, str) and reset_time:
+                    win["resets_at"] = parse_antigravity_timestamp(reset_time).isoformat(timespec="seconds")
+                elif type(reset_secs) in (int, float) and math.isfinite(reset_secs) and reset_secs >= 0:
+                    win["resets_at"] = (observed_at + timedelta(seconds=reset_secs)).astimezone().isoformat(timespec="seconds")
+            except (OverflowError, ValueError):
+                pass
+            seen.add(bucket_id)
+            windows.append(win)
     return windows
 
 
-def run_antigravity_pty(argv_base):
-    """公式 agy を一時 statusLine 設定で起動し、プロンプト送信なしで残量 JSON を受け取る。"""
-    with tempfile.TemporaryDirectory(prefix="agy-quota-") as tmpdir:
-        out_path = os.path.join(tmpdir, "capture.json")
-        hook_path = os.path.join(tmpdir, "capture-statusline.py")
-        with open(hook_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                f"#!{sys.executable}\n"
-                "import json, os, sys\n"
-                "try:\n"
-                "    data = json.load(sys.stdin)\n"
-                "except Exception:\n"
-                "    sys.exit(0)\n"
-                "if isinstance(data, dict) and isinstance(data.get('quota'), dict) and data['quota']:\n"
-                f"    out = {out_path!r}\n"
-                "    tmp = out + '.tmp'\n"
-                "    with open(tmp, 'w', encoding='utf-8') as f:\n"
-                "        json.dump(data, f)\n"
-                "    os.replace(tmp, out)\n"
-            )
-        os.chmod(hook_path, 0o700)
-        settings = json.dumps({"statusLine": {"type": "command", "command": hook_path}})
-        proc, fd = start_pty_process(list(argv_base) + ["--settings", settings], WORKDIR, PTY_ROWS, PTY_COLS)
-        pending = b""
-        answered = {}
-        payload = None
-        start = time.monotonic()
+def run_antigravity_usage(agy):
+    """公式 agy usage --json で利用枠 JSON を取得する。"""
+    try:
+        proc = subprocess.Popen(
+            [agy, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError:
+        return None, "io_error"
+    with proc:
         try:
-            while time.monotonic() - start < AGY_TIMEOUT:
-                r, _, _ = select.select([fd], [], [], 0.2)
-                if r:
-                    try:
-                        chunk = os.read(fd, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    pending = answer_queries(fd, pending + chunk, answered)
-                if os.path.isfile(out_path):
-                    try:
-                        with open(out_path, encoding="utf-8") as fh:
-                            payload = json.load(fh)
-                        break
-                    except (OSError, json.JSONDecodeError):
-                        pass
-        finally:
-            try:
-                try:
-                    os.write(fd, b"/exit\r")
-                except OSError:
-                    pass
-                stop_process(proc, pty_fd=fd, grace=0.2)
-            finally:
-                os.close(fd)
-        if not isinstance(payload, dict):
-            raise PtyError("antigravity_quota_unconfirmed")
-        return payload
+            output, _ = proc.communicate(timeout=AGY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # agy が起動した MCP サーバーなどの子プロセスも残さない。
+            stop_process(proc)
+            return None, "timeout"
+    if proc.returncode != 0:
+        return None, "antigravity_quota_unconfirmed"
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return None, "parse_failed"
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return None, "antigravity_quota_unconfirmed"
+    return payload, None
 
 
 def fetch_antigravity(account_id="antigravity", label="Antigravity CLI", cli="agy",
                       exclude_bucket_prefixes=()):
-    """公式 Antigravity CLI の起動時 statusLine 経由で利用枠を収集する。"""
+    """公式 Antigravity CLI の usage サブコマンドで利用枠を収集する。"""
     acct = blank_account(account_id, label, provider="antigravity")
     agy = shutil.which(cli, path=augmented_path())
     if not agy:
         acct["error"] = "cli_missing"
         return acct
-    try:
-        try:
-            payload = run_antigravity_pty([agy])
-        except PtyError:
-            log(f"{account_id}: retrying once")
-            payload = run_antigravity_pty([agy])
-    except (PtyError, OSError) as exc:
-        acct["error"] = str(exc) if isinstance(exc, PtyError) else "io_error"
-        log(f"{account_id}: error={acct['error']}")
+    payload, err = run_antigravity_usage(agy)
+    if err in ("timeout", "antigravity_quota_unconfirmed"):
+        log(f"{account_id}: retrying once")
+        payload, err = run_antigravity_usage(agy)
+    if err:
+        acct["error"] = err
+        log(f"{account_id}: error={err}")
         return acct
     observed_at = datetime.now(timezone.utc)
     windows = parse_antigravity_windows(payload, observed_at, exclude_bucket_prefixes=exclude_bucket_prefixes)
@@ -1456,6 +1471,9 @@ def orca_ms_to_iso(value):
 
 def orca_antigravity_bucket_id(bucket):
     """Orca の利用枠表記を agy 側のバケット名（gemini-5h 等）へ正規化する。"""
+    raw_id = str(bucket.get("id") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", raw_id):
+        return raw_id
     group = str(bucket.get("group") or "").strip().lower()
     name = str(bucket.get("name") or "").strip().lower()
     window_name = str(bucket.get("windowName") or "").strip().lower()
@@ -1764,6 +1782,7 @@ def main(argv=None):
         }
         write_json(OUT_PATH, payload)
         log(f"wrote {OUT_PATH}")
+        trim_log()
     notify_widget()
     return 0
 

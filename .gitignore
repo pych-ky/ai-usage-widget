@@ -5,10 +5,7 @@ config.json
 
 # Runtime data & logs
 ai-usage.json
-antigravity-quota.json
-heartbeat.json
 *.log
-copilot-raw.txt
 locks/
 workdir/
 
