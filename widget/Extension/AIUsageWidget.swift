@@ -30,12 +30,10 @@ struct UsageTimelineProvider: TimelineProvider {
 
     // Render only the current dashboard, regardless of how many quotas expire separately.
     func timeline(from directory: URL, now: Date) -> Timeline<UsageEntry> {
-        var loader = UsageLoader(from: directory, now: now)
-        let snapshot = loader.snapshot()
+        let snapshot = UsageLoader.load(from: directory, now: now)
         let entry = UsageEntry(date: now, snapshot: snapshot)
         // Request a fresh view at expiry even when the collector is paused.
-        let refresh = min(snapshot.nextSuggestedRefresh, loader.expirations.min() ?? .distantFuture)
-        return Timeline(entries: [entry], policy: .after(refresh))
+        return Timeline(entries: [entry], policy: .after(snapshot.nextSuggestedRefresh))
     }
 }
 
