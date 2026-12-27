@@ -34,10 +34,9 @@ final class DashboardModel: ObservableObject {
 
     // Run the collector and reload the dashboard snapshot.
     func refresh() async {
-        guard !refreshing else { return }
         refreshing = true
         failure = nil
-        failure = await collectUsage(in: UsageLoader.defaultDataDirectory())
+        failure = await collectUsage()
         snapshot = UsageLoader.load()
         refreshing = false
     }
@@ -150,21 +149,13 @@ enum AccountFilter: String, CaseIterable {
     }
 }
 
+// Run the installed collector and return an error message on failure.
 // Use the installed collector's batch lock when a scheduled run is already in progress.
-func collectUsage(in directory: URL) async -> String? {
-    let script = directory.appendingPathComponent("collect.py")
-    let config = directory.appendingPathComponent("config.json")
-    guard FileManager.default.isReadableFile(atPath: script.path),
-          FileManager.default.isReadableFile(atPath: config.path) else {
-        return "収集用の collect.py と config.json をインストールしてください。"
-    }
+func collectUsage() async -> String? {
+    let directory = UsageLoader.dataDirectory.path
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["AI_USAGE_DATA_DIR=\(directory.path)", "python3", script.path, "--config", config.path, "--wait"]
-    process.currentDirectoryURL = directory
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
+    process.arguments = ["AI_USAGE_DATA_DIR=\(directory)", "python3", "\(directory)/collect.py", "--wait"]
     return await withCheckedContinuation { continuation in
         process.terminationHandler = { task in
             continuation.resume(returning: task.terminationStatus == 0 ? nil : "更新できませんでした。Python 3 と設定を確認してください。")

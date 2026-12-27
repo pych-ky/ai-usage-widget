@@ -177,14 +177,6 @@ struct AccountCardView: View {
                     quotaRow(row)
                 }
             }
-
-            if !list {
-                ForEach(card.footerNotes, id: \.self) { note in
-                    Text(note)
-                        .font(.system(size: detail ? 12 : 10.5))
-                        .foregroundStyle(UsagePalette.textMuted)
-                }
-            }
         }
         .padding(.horizontal, style.size(0, 12, 18))
         .padding(.vertical, style.size(0, 8, 15))
