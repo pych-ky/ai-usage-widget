@@ -1,17 +1,6 @@
-# Files kept out of Git: personal config, runtime data and build artifacts
-
-# Local personal configuration (keep custom labels/accounts out of Git)
+# Files kept out of Git: personal config, usage data, logs and caches
 config.json
-
-# Runtime data & logs
 ai-usage.json
 *.log
-locks/
-workdir/
-
-# Build & OS artifacts
 __pycache__/
-*.pyc
 .DS_Store
-build/
-*.app/

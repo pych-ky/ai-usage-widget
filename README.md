@@ -79,17 +79,13 @@ Add one entry per account with `"provider": "codex"`. Give each entry a unique `
   "provider": "codex",
   "label": "Codex (Work)",
   "short_label": "Work Codex",
-  "command": "codex",
-  "codex_home": "~/.codex-work",
-  "use_login_shell": false,
-  "exclude_limit_ids": [],
-  "enabled": true
+  "codex_home": "~/.codex-work"
 }
 ```
 
 ### Set the GitHub Copilot working directory
 
-When `copilot_workdir` is `null`, the collector uses the first existing directory in `trustedFolders` in `~/.copilot/config.json`. To use a specific directory, set `copilot_workdir` to a trusted folder or one of its subdirectories.
+By default, the collector uses the first existing directory in `trustedFolders` in `~/.copilot/config.json`. To use a specific directory, set the top-level `copilot_workdir` to a trusted folder or one of its subdirectories.
 
 ### Exclude Antigravity quotas
 

@@ -13,8 +13,7 @@ struct UsageTimelineProvider: TimelineProvider {
     // Return the placeholder immediately without reading saved usage.
     func placeholder(in context: Context) -> UsageEntry {
         let now = Date()
-        let snapshot = UsageSnapshot(cards: [], nextSuggestedRefresh: now, notice: UsageEntry.loadingNotice)
-        return UsageEntry(date: now, snapshot: snapshot)
+        return UsageEntry(date: now, snapshot: UsageSnapshot(nextSuggestedRefresh: now, notice: UsageEntry.loadingNotice))
     }
 
     // Supply a preview of the current usage.
@@ -25,15 +24,10 @@ struct UsageTimelineProvider: TimelineProvider {
 
     // Send the current timeline to WidgetKit.
     func getTimeline(in context: Context, completion: @escaping (Timeline<UsageEntry>) -> Void) {
-        completion(timeline(from: UsageLoader.defaultDataDirectory(), now: Date()))
-    }
-
-    // Render only the current dashboard, regardless of how many quotas expire separately.
-    func timeline(from directory: URL, now: Date) -> Timeline<UsageEntry> {
-        let snapshot = UsageLoader.load(from: directory, now: now)
-        let entry = UsageEntry(date: now, snapshot: snapshot)
+        let now = Date()
+        let snapshot = UsageLoader.load(now: now)
         // Request a fresh view at expiry even when the collector is paused.
-        return Timeline(entries: [entry], policy: .after(snapshot.nextSuggestedRefresh))
+        completion(Timeline(entries: [UsageEntry(date: now, snapshot: snapshot)], policy: .after(snapshot.nextSuggestedRefresh)))
     }
 }
 
@@ -286,22 +280,11 @@ struct AIUsageWidgetView: View {
     private func splitColumns(_ cards: [AccountCardModel]) -> ([AccountCardModel], [AccountCardModel]) {
         guard cards.count > 1 else { return (cards, []) }
         let weights = cards.map { card in
-            let noteCount = card.rows.filter { $0.subNote != nil }.count + card.footerNotes.count
-            return max(card.rows.count, 1) + noteCount + 1
+            max(card.rows.count, 1) + card.rows.filter { $0.subNote != nil }.count + 1
         }
-        let total = weights.reduce(0, +)
-        var bestSplit = 1
-        var bestDiff = Int.max
-        var leftWeight = 0
-        for split in 1..<cards.count {
-            leftWeight += weights[split - 1]
-            let diff = abs(leftWeight - (total - leftWeight))
-            if diff < bestDiff {
-                bestDiff = diff
-                bestSplit = split
-            }
-        }
-        return (Array(cards[..<bestSplit]), Array(cards[bestSplit...]))
+        let imbalance = { (split: Int) in abs(weights[..<split].reduce(0, +) - weights[split...].reduce(0, +)) }
+        let split = (1..<cards.count).min { imbalance($0) < imbalance($1) }!
+        return (Array(cards[..<split]), Array(cards[split...]))
     }
 }
 

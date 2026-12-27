@@ -35,42 +35,21 @@ import json, os, plistlib, sys
 
 config_src, out_path, label, python_bin, data_dir = sys.argv[1:]
 
-quiet_hours = set()
 with open(config_src, encoding="utf-8") as fh:
-    cfg = json.load(fh)
-qh = cfg.get("quiet_hours") if isinstance(cfg, dict) else None
-if qh is not None:
-    if not isinstance(qh, dict):
-        raise SystemExit("config.quiet_hours must be an object or null")
-    start, end = qh.get("start"), qh.get("end")
-    if (
-        type(start) is not int or type(end) is not int
-        or not (0 <= start <= 23 and 0 <= end <= 24)
-    ):
+    quiet_hours = json.load(fh).get("quiet_hours")
+entries = [{"Minute": m} for m in range(0, 60, 10)]
+if quiet_hours is not None:
+    start, end = quiet_hours["start"], quiet_hours["end"]
+    if not (type(start) is type(end) is int and 0 <= start <= 23 and 0 <= end <= 24):
         raise SystemExit("config.quiet_hours start must be 0..23 and end must be 0..24")
     if start == 0 and end == 24:
         raise SystemExit("config.quiet_hours cannot pause all 24 hours")
-    if start <= end:
-        quiet_hours = set(range(start, end))
-    else:
-        quiet_hours = set(range(start, 24)) | set(range(end))
-
-minutes = range(0, 60, 10)
-if quiet_hours:
-    entries = [
-        {"Hour": h, "Minute": m}
-        for h in range(24) if h not in quiet_hours
-        for m in minutes
-    ]
-else:
-    entries = [{"Minute": m} for m in minutes]
+    paused = range(start, end) if start <= end else {*range(start, 24), *range(end)}
+    entries = [{"Hour": h, **entry} for h in range(24) if h not in paused for entry in entries]
 
 agent = {
     "Label": label,
-    "ProgramArguments": [
-        python_bin, os.path.join(data_dir, "collect.py"),
-        "--config", os.path.join(data_dir, "config.json"),
-    ],
+    "ProgramArguments": [python_bin, os.path.join(data_dir, "collect.py")],
     "EnvironmentVariables": {"AI_USAGE_DATA_DIR": data_dir},
     "StartCalendarInterval": entries,
     "StandardOutPath": os.path.join(data_dir, "launchd-out.log"),
@@ -82,7 +61,6 @@ with open(out_path, "wb") as fh:
 PY
 
 cp "${SCRIPT_DIR}/collect.py" "${DATA_DIR}/collect.py"
-chmod +x "${DATA_DIR}/collect.py"
 if [[ ! "${CONFIG_SRC}" -ef "${CONFIG_DEST}" ]]; then
   cp "${CONFIG_SRC}" "${CONFIG_DEST}"
   echo "Installed ${CONFIG_DEST} from ${CONFIG_SRC}"

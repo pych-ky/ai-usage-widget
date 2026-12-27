@@ -18,12 +18,10 @@ ARCH="$(uname -m)"
 MIN_MACOS="14.0"
 TARGET="${ARCH}-apple-macos${MIN_MACOS}"
 SHARED_SOURCES=(Shared/UsageModels.swift Shared/UsageViews.swift)
-DATA_DIR_REL_CLEAN="${DATA_DIR_REL#/}"
-DATA_DIR_REL_CLEAN="${DATA_DIR_REL_CLEAN%/}"
 BUILD_FINGERPRINT="$(
   cd "${SCRIPT_DIR}"
   {
-    printf '%s\n' "${TARGET}" "${APP_NAME}" "${APP_BUNDLE_ID}" "${DATA_DIR_REL_CLEAN}"
+    printf '%s\n' "${TARGET}" "${APP_NAME}" "${APP_BUNDLE_ID}" "${DATA_DIR_REL}"
     shasum -a 256 build.sh App/AIUsageApp.swift \
       "${SHARED_SOURCES[@]}" Extension/AIUsageWidget.swift
   } | shasum -a 256 | cut -d ' ' -f 1
@@ -31,10 +29,8 @@ BUILD_FINGERPRINT="$(
 
 # Whether PlugInKit lists the extension at this install path.
 widget_is_registered() {
-  local ext_path
-  ext_path="$(CDPATH='' cd -- "${INSTALL_DIR}" && pwd -P)/${APP_NAME}.app/Contents/PlugIns/${EXT_NAME}.appex"
   pluginkit -m -A -D -v -i "${EXT_BUNDLE_ID}" 2>/dev/null |
-    awk -F '\t' -v path="${ext_path}" '$NF == path { found = 1 } END { exit !found }'
+    awk -F '\t' -v path="$(realpath "${EXT_BUNDLE}")" '$NF == path { found = 1 } END { exit !found }'
 }
 
 # Registers the app and its extension, then reloads the widget.
@@ -49,12 +45,10 @@ register_widget() {
   "${APP_BUNDLE}/Contents/MacOS/${APP_EXEC}" --reload-widget >/dev/null 2>&1 || true
 }
 
-# Whether an app bundle is complete, validly signed and built from the current inputs.
+# Whether an app bundle is validly signed and built from the current inputs.
 matches_build() {
-  local bundle="$1" extension="$1/Contents/PlugIns/${EXT_NAME}.appex"
-  [[ -x "${bundle}/Contents/MacOS/${APP_EXEC}" && -x "${extension}/Contents/MacOS/${EXT_NAME}" ]] &&
-    [[ "$(/usr/libexec/PlistBuddy -c 'Print AIUsageBuildFingerprint' "${bundle}/Contents/Info.plist" 2>/dev/null)" == "${BUILD_FINGERPRINT}" ]] &&
-    codesign --verify --deep --strict "${bundle}" 2>/dev/null
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print AIUsageBuildFingerprint' "$1/Contents/Info.plist" 2>/dev/null)" == "${BUILD_FINGERPRINT}" ]] &&
+    codesign --verify --deep --strict "$1" 2>/dev/null
 }
 
 # Replaces the installed app with the staged build and registers it unless SKIP_REGISTER=1.
@@ -88,7 +82,7 @@ install_app() {
     register_widget
   fi
 
-  echo "Installed: ${APP_BUNDLE} (bundle=${APP_BUNDLE_ID}, data=~/${DATA_DIR_REL_CLEAN})"
+  echo "Installed: ${APP_BUNDLE} (bundle=${APP_BUNDLE_ID}, data=~/${DATA_DIR_REL})"
 }
 
 if matches_build "${APP_BUNDLE}"; then
@@ -139,7 +133,7 @@ swiftc "${swift_args[@]}" -application-extension \
 ENTITLEMENTS_PATH="${TMP_STAGE}/entitlements.plist"
 python3 - "${STAGE_APP}" "${STAGE_EXT}" "${ENTITLEMENTS_PATH}" \
   "${APP_NAME}" "${APP_EXEC}" "${APP_BUNDLE_ID}" "${EXT_NAME}" "${EXT_BUNDLE_ID}" \
-  "${BUILD_VERSION}" "${BUILD_FINGERPRINT}" "${MIN_MACOS}" "${DATA_DIR_REL_CLEAN}" <<'PY'
+  "${BUILD_VERSION}" "${BUILD_FINGERPRINT}" "${MIN_MACOS}" "${DATA_DIR_REL}" <<'PY'
 import plistlib, sys
 from pathlib import Path
 
