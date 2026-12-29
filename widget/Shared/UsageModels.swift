@@ -118,8 +118,8 @@ struct UsageLoader {
     // App Sandbox redirects NSHomeDirectory() to the container; getpwuid returns the real user home.
     static let dataDirectory: URL = {
         let relativePath = Bundle.main.object(forInfoDictionaryKey: "AIUsageDataDirectoryRelativePath") as! String
-        return URL(fileURLWithPath: String(cString: getpwuid(getuid()).pointee.pw_dir))
-            .appendingPathComponent(relativePath, isDirectory: true)
+        return URL(filePath: String(cString: getpwuid(getuid()).pointee.pw_dir))
+            .appending(path: relativePath, directoryHint: .isDirectory)
     }()
 
     // Builds the widget snapshot from config.json and ai-usage.json, including the next refresh date.
@@ -132,7 +132,7 @@ struct UsageLoader {
     private mutating func snapshot(from directory: URL) -> UsageSnapshot {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+        guard let data = try? Data(contentsOf: directory.appending(path: "config.json")),
               let config = try? decoder.decode(WidgetConfigFile.self, from: data) else {
             return UsageSnapshot(nextSuggestedRefresh: nextRefresh, notice: "config.json を読み込めません。設定を確認してください。")
         }
@@ -146,7 +146,7 @@ struct UsageLoader {
         }
         let usage: AIUsageFile
         do {
-            let data = try Data(contentsOf: directory.appendingPathComponent("ai-usage.json"))
+            let data = try Data(contentsOf: directory.appending(path: "ai-usage.json"))
             usage = try decoder.decode(AIUsageFile.self, from: data)
         } catch CocoaError.fileReadNoSuchFile {
             return UsageSnapshot(nextSuggestedRefresh: nextRefresh, notice: "データがありません。アプリの「今すぐ更新」で取得できます。")

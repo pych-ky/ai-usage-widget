@@ -154,7 +154,7 @@ enum AccountFilter: String, CaseIterable {
 func collectUsage() async -> String? {
     let directory = UsageLoader.dataDirectory.path
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.executableURL = URL(filePath: "/usr/bin/env")
     process.arguments = ["AI_USAGE_DATA_DIR=\(directory)", "python3", "\(directory)/collect.py", "--wait"]
     return await withCheckedContinuation { continuation in
         process.terminationHandler = { task in

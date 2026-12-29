@@ -24,10 +24,10 @@ struct UsageTimelineProvider: TimelineProvider {
 
     // Send the current timeline to WidgetKit.
     func getTimeline(in context: Context, completion: @escaping (Timeline<UsageEntry>) -> Void) {
-        let now = Date()
-        let snapshot = UsageLoader.load(now: now)
-        // Request a fresh view at expiry even when the collector is paused.
-        completion(Timeline(entries: [UsageEntry(date: now, snapshot: snapshot)], policy: .after(snapshot.nextSuggestedRefresh)))
+        getSnapshot(in: context) { entry in
+            // Request a fresh view at expiry even when the collector is paused.
+            completion(Timeline(entries: [entry], policy: .after(entry.snapshot.nextSuggestedRefresh)))
+        }
     }
 }
 
