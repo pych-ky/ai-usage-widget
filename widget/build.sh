@@ -13,6 +13,11 @@ INSTALL_DIR="${1:-/Applications}"
 APP_BUNDLE="${INSTALL_DIR}/${APP_NAME}.app"
 EXT_BUNDLE="${APP_BUNDLE}/Contents/PlugIns/${EXT_NAME}.appex"
 SKIP_REGISTER="${SKIP_REGISTER:-0}"
+# Codex's sandbox blocks PlugInKit and signals to the running extension.
+if [[ "${SKIP_REGISTER}" != "1" && -n "${CODEX_SANDBOX:-}" ]]; then
+  SKIP_REGISTER=1
+  echo "Skipping widget registration and shutdown of any old extension. Both must run outside the Codex sandbox."
+fi
 
 ARCH="$(uname -m)"
 MIN_MACOS="14.0"
